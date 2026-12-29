@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#230A44">
+  <meta name="description" content="Play Poka, the Kenyan card game, against built-in bots or trained PPO models in your browser.">
+  <title>Poka · Web Table</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/static/fonts/bebas-neue-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/rubik-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="mode-lobby is-booting">
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <div class="boot-card">
+      <div class="boot-mark" aria-hidden="true"><span>7</span><i><svg class="suit-icon suit-icon-hearts" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.2C9.4 19.1 3 14.4 3 8.9 3 5.6 5.5 3.2 8.6 3.2c1.6 0 3 .8 3.9 2.1.9-1.3 2.3-2.1 3.9-2.1 3.1 0 5.6 2.4 5.6 5.7 0 5.5-6.4 10.2-10 12.3Z"/></svg></i></div>
+      <p class="boot-title">Shuffling the deck…</p>
+      <p class="boot-sub">Warming up the table</p>
+    </div>
+  </div>
+  <noscript>
+    <div class="noscript">Poka needs JavaScript enabled to run this interactive table.</div>
+  </noscript>
+
+  <header class="topbar">
+    <button type="button" class="brand" id="brand-home" aria-label="Poka home">
+      <span class="brand-mark" aria-hidden="true">
+        <span class="brand-card brand-card-back"></span>
+        <span class="brand-card brand-card-front">A<i><svg class="suit-icon suit-icon-spades" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.2C9.1 6.1 4 8.9 4 13.1 4 16 6.1 18 8.7 18c1.1 0 2.2-.4 3.1-1.1-.2 1.9-1 3.4-2.6 4.6h5.6c-1.6-1.2-2.4-2.7-2.6-4.6.9.7 2 1.1 3.1 1.1 2.6 0 4.7-2 4.7-4.9C20 8.9 14.9 6.1 12 2.2Z"/></svg></i></span>
+      </span>
+      <span class="brand-text"><strong>POKA</strong><small>Web Table</small></span>
+    </button>
+    <div class="topbar-actions">
+      <button type="button" class="icon-btn" id="btn-rules" aria-label="How to play Poka" title="How to play">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15.5H6.5A2.5 2.5 0 0 0 4 21V5.5Z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/><path d="M8 7h7M8 10.5h5"/></svg>
+        <span class="btn-label">Rules</span>
+      </button>
+      <button type="button" class="icon-btn" id="btn-sound" aria-label="Mute sound" title="Mute sound">
+        <span class="sound-icon" id="sound-icon-on">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5h3L12 5.5v13l-5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>
+        </span>
+        <span class="sound-icon" id="sound-icon-off" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5h3L12 5.5v13l-5-4H4z"/><path d="m16 9.5 5 5m0-5-5 5"/></svg>
+        </span>
+        <span class="btn-label" id="sound-label">Sound</span>
+      </button>
+      <button type="button" class="icon-btn game-only" id="btn-new-game" aria-label="Start a new game" title="Start a new game">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/></svg>
+        <span class="btn-label">New game</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- ============================== LOBBY ============================== -->
+    <section class="lobby-screen" id="lobby-screen" aria-label="Set up a new game">
+      <div class="lobby-grid">
+        <section class="hero" aria-labelledby="hero-title">
+          <div class="eyebrow"><span class="eyebrow-line"></span>Kenyan card game</div>
+          <h1 id="hero-title">Pull up a chair.<br><em>Poka</em> is dealt.</h1>
+          <p class="hero-lead">Outlast your rivals, stack the penalties, and save a normal card for the winning play. Choose your opponent, pick a seat count, and let the cards do the talking.</p>
+
+          <div class="hero-stage" aria-hidden="true">
+            <div class="hero-orbit orbit-one"></div>
+            <div class="hero-orbit orbit-two"></div>
+            <div class="hero-fan" id="hero-fan"></div>
+            <span class="hero-chip chip-question">Q <b>→</b> 8 <b>→</b> 7</span>
+            <span class="hero-chip chip-penalty">+5 Joker</span>
+            <span class="hero-chip chip-ace">A calls a suit</span>
+          </div>
+
+          <ul class="hero-points" aria-label="Platform highlights">
+            <li>
+              <span class="point-mark">2–4</span>
+              <span><b>Players</b><small>You + up to 3 bots</small></span>
+            </li>
+            <li>
+              <span class="point-mark">AI</span>
+              <span><b>Built-in &amp; trained</b><small>Bots or trained PPO</small></span>
+            </li>
+            <li>
+              <span class="point-mark">1st</span>
+              <span><b>Normal card wins</b><small>The last card matters</small></span>
+            </li>
+          </ul>
+        </section>
+
+        <section class="setup-card" aria-labelledby="setup-title">
+          <div class="setup-head">
+            <div>
+              <span class="overline">New game</span>
+              <h2 id="setup-title">Set the table</h2>
+            </div>
+            <div class="setup-seal" aria-hidden="true"><svg class="suit-icon suit-icon-spades" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.2C9.1 6.1 4 8.9 4 13.1 4 16 6.1 18 8.7 18c1.1 0 2.2-.4 3.1-1.1-.2 1.9-1 3.4-2.6 4.6h5.6c-1.6-1.2-2.4-2.7-2.6-4.6.9.7 2 1.1 3.1 1.1 2.6 0 4.7-2 4.7-4.9C20 8.9 14.9 6.1 12 2.2Z"/></svg></div>
+          </div>
+
+          <form id="setup-form" novalidate>
+            <fieldset class="form-section">
+              <legend class="section-label">
+                <span class="step-num">1</span>
+                <span>Opponent model</span>
+                <span class="section-hint" id="model-count-hint"></span>
+              </legend>
+              <div class="model-list" id="model-list" role="radiogroup" aria-label="Opponent model"></div>
+              <p class="field-note" id="model-note" hidden></p>
+            </fieldset>
+
+            <fieldset class="form-section">
+              <legend class="section-label">
+                <span class="step-num">2</span>
+                <span>Number of opponents</span>
+              </legend>
+              <div class="opponent-options" id="opponent-options" role="radiogroup" aria-label="Number of opponents">
+                <label class="opp-option">
+                  <input class="sr-radio" type="radio" name="opponents" value="1" checked>
+                  <span class="opp-body">
+                    <span class="opp-top">
+                      <span class="opp-dots" aria-hidden="true"><i class="seat-dot human"></i><i class="seat-dot bot"></i></span>
+                      <span class="opp-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7"/></svg></span>
+                    </span>
+                    <span class="opp-number">1</span>
+                    <span class="opp-name">opponent</span>
+                    <span class="opp-desc">Heads-up · 2 players</span>
+                  </span>
+                </label>
+                <label class="opp-option">
+                  <input class="sr-radio" type="radio" name="opponents" value="2">
+                  <span class="opp-body">
+                    <span class="opp-top">
+                      <span class="opp-dots" aria-hidden="true"><i class="seat-dot human"></i><i class="seat-dot bot"></i><i class="seat-dot bot"></i></span>
+                      <span class="opp-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7"/></svg></span>
+                    </span>
+                    <span class="opp-number">2</span>
+                    <span class="opp-name">opponents</span>
+                    <span class="opp-desc">Three-way · 3 players</span>
+                  </span>
+                </label>
+                <label class="opp-option">
+                  <input class="sr-radio" type="radio" name="opponents" value="3">
+                  <span class="opp-body">
+                    <span class="opp-top">
+                      <span class="opp-dots" aria-hidden="true"><i class="seat-dot human"></i><i class="seat-dot bot"></i><i class="seat-dot bot"></i><i class="seat-dot bot"></i></span>
+                      <span class="opp-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7"/></svg></span>
+                    </span>
+                    <span class="opp-number">3</span>
+                    <span class="opp-name">opponents</span>
+                    <span class="opp-desc">Full table · 4 players</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <details class="seed-details" id="seed-details">
+              <summary>
+                <span class="summary-left">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+                  Game options
+                </span>
+                <span class="summary-hint">Seed · replay a deal</span>
+                <svg class="summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="seed-body">
+                <label for="seed-input">Seed <span>(optional)</span></label>
+                <input type="number" id="seed-input" name="seed" inputmode="numeric" min="0" max="2147483647" step="1" placeholder="Random shuffle" autocomplete="off">
+                <p>Leave blank for a fresh shuffle, or enter a whole number to replay the same deal and bot moves.</p>
+              </div>
+            </details>
+
+            <div class="form-error" id="setup-error" role="alert" hidden></div>
+
+            <button type="submit" class="btn btn-primary btn-deal" id="deal-btn">
+              <span class="btn-text">Deal me in</span>
+              <span class="btn-arrow" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+              </span>
+              <span class="btn-spinner" aria-hidden="true"></span>
+            </button>
+            <p class="setup-footnote">First turn is chosen at random. Only a normal card can win the round.</p>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- ============================== GAME ============================== -->
+    <section class="game-screen" id="game-screen" aria-label="Poka table" hidden>
+      <div class="game-layout">
+        <div class="stage">
+          <section class="table-surface" id="table-surface" data-opponents="1" aria-label="Card table">
+            <div class="felt-pattern" aria-hidden="true"></div>
+            <div class="table-watermark" aria-hidden="true"><span>POKA</span></div>
+            <div class="opponents-layer" id="opponents-layer"></div>
+            <div class="center-area" id="center-area"></div>
+          </section>
+
+          <section class="hand-dock" id="hand-dock" aria-label="Your hand and actions">
+            <div class="turn-bar" id="turn-bar"></div>
+            <div class="hand-wrap">
+              <div class="hand-head">
+                <div class="hand-title">
+                  <span class="you-avatar" aria-hidden="true">YOU</span>
+                  <span><b>Your hand</b><small id="hand-meta">4 cards</small></span>
+                </div>
+                <span class="hand-tip" id="hand-tip"></span>
+              </div>
+              <div class="hand" id="hand" role="group" aria-label="Your cards"></div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="activity-panel" aria-label="Move history">
+          <div class="panel-head">
+            <div>
+              <span class="overline">At this table</span>
+              <h2>Move history</h2>
+            </div>
+            <span class="live-pill" id="live-pill"><span class="live-dot"></span><span id="live-label">Live</span></span>
+          </div>
+          <div class="panel-facts" id="panel-facts"></div>
+          <div class="log" id="log" role="region" aria-label="Moves played so far" tabindex="0"></div>
+          <div class="panel-foot">
+            <span class="panel-tip">Last card must be normal to win.</span>
+            <button type="button" class="text-btn" id="sidebar-rules">Full rules</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============================== RULES ============================== -->
+  <div class="overlay" id="rules-overlay" hidden>
+    <div class="modal rules-modal" role="dialog" aria-modal="true" aria-labelledby="rules-title">
+      <button type="button" class="modal-close" id="rules-close" aria-label="Close rules">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <div class="rules-head">
+        <span class="overline">The rulebook</span>
+        <h2 id="rules-title">How to play Poka</h2>
+        <p>Poka is a shedding game for 2–4 players. Match the top card, chain your plays, and be first to empty your hand — with a normal card.</p>
+      </div>
+      <div class="rules-grid">
+        <article class="rule-card">
+          <span class="rule-num">01</span>
+          <h3>The goal</h3>
+          <p>Be first to play every card in your hand. Your <b>last card must be a normal card</b> — 4, 5, 6, 7, 9 or 10. Finish on another special card and you don't win: you stay cardless and pick up on your next turn. A question played as your last card must be answered with a pick straight away.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">02</span>
+          <h3>Your turn</h3>
+          <p>Play a card matching the top card by <b>rank or suit</b>. You can keep chaining more cards of the <b>same rank</b>, then end your turn. At the start of a normal turn you may also pick one card, even if you have a play.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">03</span>
+          <h3>Penalties</h3>
+          <p><b>2</b> adds 2 cards to the penalty pile, <b>3</b> adds 3, and a <b>Joker</b> adds 5. Penalties accumulate. Facing one, add a matching penalty card (then more of the same rank), wipe it out with an Ace, or pick up the whole total. Jokers match by colour only — red suits are hearts and diamonds, black suits are spades and flowers.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">04</span>
+          <h3>Aces</h3>
+          <p>Lead an Ace on a normal turn to <b>call any suit</b>; the Ace ends your turn. Facing a penalty, an Ace <b>nullifies the entire total</b> instead. It can never do both at once, and after a nullify play continues on the last penalty card.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">05</span>
+          <h3>Questions: Q &amp; 8</h3>
+          <p>Play <b>Qs</b> and <b>8s</b> in either order — more of the same rank, or switch between Q and 8 when the suit matches (for example, 8 of diamonds then Q of diamonds). Then play a normal answer of one rank whose first card matches the last question's suit. No other specials in between. If you can't or won't answer, pick one card and your turn ends.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">06</span>
+          <h3>Jacks &amp; Kings</h3>
+          <p>A <b>Jack</b> skips the next player; chain Jacks to skip more players. A <b>King</b> reverses the direction of play; chain Kings to reverse it again. After chaining, the turn ends.</p>
+        </article>
+        <article class="rule-card">
+          <span class="rule-num">07</span>
+          <h3>Running out</h3>
+          <p>When someone has to pick and the draw pile is empty, keep the top discard and shuffle the rest back into the draw pile. If there is nothing left to shuffle, the round ends in a draw.</p>
+        </article>
+        <article class="rule-card rule-card-controls">
+          <span class="rule-num">08</span>
+          <h3>Around the table</h3>
+          <p><b>Lifted cards</b> are legal right now — click one to play. A playable Ace on a normal lead asks you to call a suit. Use the buttons above your hand to end your turn or pick. The full reference lives in <code>RULES.md</code>.</p>
+        </article>
+      </div>
+      <div class="rules-foot">
+        <span>First turn is dealt at random. Everyone else is a bot using the model you chose.</span>
+        <button type="button" class="btn btn-primary" id="rules-done">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================== SUIT PICKER ============================== -->
+  <div class="overlay" id="suit-overlay" hidden>
+    <div class="modal suit-modal" role="dialog" aria-modal="true" aria-labelledby="suit-title">
+      <button type="button" class="modal-close" id="suit-close" aria-label="Cancel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <div class="suit-head">
+        <div class="suit-preview" id="suit-preview" aria-hidden="true"></div>
+        <div>
+          <span class="overline">Ace · suit change</span>
+          <h2 id="suit-title">Call a suit</h2>
+          <p>Your Ace is wild. Pick the suit the next player has to follow. The Ace ends your turn.</p>
+        </div>
+      </div>
+      <div class="suit-options" id="suit-options"></div>
+    </div>
+  </div>
+
+  <!-- ============================== LEAVE CONFIRM ============================== -->
+  <div class="overlay" id="leave-overlay" hidden>
+    <div class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="leave-title" aria-describedby="leave-desc">
+      <span class="overline">Leave table</span>
+      <h2 id="leave-title">Walk away from this hand?</h2>
+      <p id="leave-desc">The current round will be abandoned. You can always deal a new game.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="leave-cancel">Keep playing</button>
+        <button type="button" class="btn btn-danger" id="leave-confirm">Leave table</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================== RESULT ============================== -->
+  <div class="overlay" id="result-overlay" hidden>
+    <div class="modal result-modal" role="dialog" aria-modal="true" aria-labelledby="result-title">
+      <button type="button" class="modal-close" id="result-close" aria-label="Close result and view the table">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <div class="result-emblem" id="result-emblem" aria-hidden="true"></div>
+      <span class="overline" id="result-kicker">Round complete</span>
+      <h2 id="result-title">You win!</h2>
+      <p class="result-subtitle" id="result-subtitle"></p>
+      <div class="result-stats" id="result-stats"></div>
+      <div class="final-hands-wrap">
+        <h3>Final hands</h3>
+        <div class="final-hands" id="final-hands"></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="result-setup">Change setup</button>
+        <button type="button" class="btn btn-primary" id="result-again">
+          <span class="btn-text">Play again</span>
+          <span class="btn-spinner" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <div id="confetti-layer" class="confetti-layer" aria-hidden="true"></div>
+  <div id="sr-status" class="sr-only" aria-live="polite"></div>
+</body>
+</html>

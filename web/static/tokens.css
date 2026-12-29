@@ -1,0 +1,64 @@
+/* DESIGN.md design tokens for the Poka web table. */
+:root {
+  /* DESIGN.md tokens: deep violet room, green felt, blue panels, glossy actions */
+  --room-0: #0A0722;
+  --room-1: #230A44;
+  --room-2: #2D0F4F;
+  --room-3: #561D6C;
+  --felt: #0D8C47;
+  --felt-edge: #1C6D42;
+  --rail: #181818;
+  --rim: #755A3C;
+  --panel: #24498D;
+  --panel-inset: #114D83;
+  --panel-edge: #66C4EA;
+  --hud: #438EC0;
+  --gold: #E8BC26;
+  --green: #72BC3C;
+  --violet: #6A25BE;
+  --ink: #322956;
+  --act-go: linear-gradient(#ADDC34, #18A825);
+  --act-fold: linear-gradient(#DD4182, #A90F4F);
+  --act-raise: linear-gradient(#F4D23A, #D98A12);
+  --card: #EDEAF5;
+  --suit-red: #CF3E39;
+  --suit-black: #23173B;
+  --card-back: #FF4D50;
+  --text: #FFFFFF;
+  --text-dim: #C9BFE6;
+  --r-card: 8px;
+  --r-button: 6px;
+  --r-panel: 20px;
+  --r-pill: 999px;
+  --shadow-lift: 0 4px 0 rgb(0 0 0 / .35), 0 8px 16px rgb(0 0 0 / .3);
+
+  /* Compatibility aliases used by the existing layout rules */
+  --bg-0: var(--room-0);
+  --bg-1: var(--room-1);
+  --bg-2: var(--room-2);
+  --felt-0: #149E52;
+  --felt-1: var(--felt);
+  --felt-2: var(--felt-edge);
+  --felt-deep: #125B38;
+  --ink-soft: #4A3F70;
+  --cream: var(--text);
+  --cream-dim: var(--text-dim);
+  --paper: #F4EFFF;
+  --paper-deep: #E6DEFA;
+  --gold-bright: #FFD95A;
+  --gold-deep: #A9780A;
+  --terracotta: #FF5A66;
+  --emerald: var(--green);
+  --teal: #1B8A6B;
+  --red: var(--suit-red);
+  --red-bright: #FF7B76;
+  --black-suit: var(--suit-black);
+  --muted: #B9ACE0;
+  --muted-dark: #8A7AB8;
+  --line: rgba(255, 255, 255, 0.16);
+  --line-strong: rgba(255, 255, 255, 0.3);
+  --shadow-lg: 0 8px 0 rgba(0, 0, 0, 0.28), 0 22px 38px rgba(0, 0, 0, 0.45);
+  --font-display: "Bebas Neue", sans-serif;
+  --font-ui: "Rubik", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}

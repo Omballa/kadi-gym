@@ -6,7 +6,6 @@ logs/
 models/
 reports/
 *.egg-info/
-web/
 QUESTIONS.md
 AGENTS.md
 IMPROVEMENTS.md
