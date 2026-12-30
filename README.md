@@ -136,7 +136,9 @@ python web/server.py
 
 Secrets (such as `GITHUB_TOKEN`) belong in `.env` locally or in your hosting
 platform's secret/environment settings on deployment; real environment
-variables always override `.env`. See
+variables always override `.env`. Restrict `/api/*` to your own domain/IP with
+`POKA_ALLOWED_HOSTS`, `POKA_ALLOWED_ORIGINS`, `POKA_ALLOWED_IPS` and (behind a
+trusted proxy) `POKA_TRUSTED_PROXIES` — see `.env.example`. See
 [`web/README.md`](web/README.md#secrets-and-deployment) for deployment and
 security notes, or run the container with
 `docker build -t kadi-gym . && docker run --env-file .env -p 8000:8000 kadi-gym`.

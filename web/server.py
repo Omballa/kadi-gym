@@ -14,12 +14,14 @@ app in ``web/static`` and a small JSON API backed by ``web.game_service``.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
 import re
 import sys
 import traceback
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -105,6 +107,205 @@ def load_env_file(path: Path | str | None = None) -> Path | None:
             os.environ[key] = value
     return env_path
 
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _split_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _normalize_hostname(value: str) -> str:
+    cleaned = value.strip().lower().rstrip(".")
+    if not cleaned:
+        raise ValueError("Host allowlist contains an empty entry")
+    candidate = cleaned if "://" in cleaned else f"//{cleaned}"
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(f"Invalid host allowlist entry: {value!r}") from exc
+    if not hostname:
+        raise ValueError(f"Invalid host allowlist entry: {value!r}")
+    return hostname.lower().rstrip(".")
+
+
+def _parse_networks(value: str | None, label: str) -> tuple[_IPNetwork, ...]:
+    networks: list[_IPNetwork] = []
+    for entry in _split_list(value):
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"Invalid {label} entry: {entry!r}") from exc
+    return tuple(networks)
+
+
+def _normalize_origin(value: str) -> str:
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid allowed origin: {value!r}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid allowed origin: {value!r}")
+    host = parsed.hostname.lower().rstrip(".")
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 80 if parsed.scheme == "http" else 443
+    port_part = f":{port}" if port is not None and port != default_port else ""
+    return f"{parsed.scheme.lower()}://{host}{port_part}"
+
+
+@dataclass(frozen=True)
+class AccessControl:
+    """Allowlists applied to /api/* requests (except the liveness probe)."""
+
+    allowed_hosts: frozenset[str] = frozenset()
+    allowed_origins: frozenset[str] = frozenset()
+    allowed_ips: tuple[_IPNetwork, ...] = ()
+    trusted_proxies: tuple[_IPNetwork, ...] = ()
+
+    @classmethod
+    def from_env(cls) -> "AccessControl":
+        return cls(
+            allowed_hosts=frozenset(
+                _normalize_hostname(item)
+                for item in _split_list(os.environ.get("POKA_ALLOWED_HOSTS"))
+            ),
+            allowed_origins=frozenset(
+                _normalize_origin(item)
+                for item in _split_list(os.environ.get("POKA_ALLOWED_ORIGINS"))
+            ),
+            allowed_ips=_parse_networks(
+                os.environ.get("POKA_ALLOWED_IPS"), "POKA_ALLOWED_IPS"
+            ),
+            trusted_proxies=_parse_networks(
+                os.environ.get("POKA_TRUSTED_PROXIES"),
+                "POKA_TRUSTED_PROXIES",
+            ),
+        )
+
+    @property
+    def active(self) -> bool:
+        return bool(
+            self.allowed_hosts
+            or self.allowed_origins
+            or self.allowed_ips
+        )
+
+    def host_allowed(self, host_header: str | None) -> bool:
+        if not self.allowed_hosts:
+            return True
+        if not host_header:
+            return False
+        try:
+            parsed = urlsplit(f"//{host_header.strip()}")
+            hostname = parsed.hostname
+            if parsed.username or parsed.password or parsed.path:
+                return False
+        except ValueError:
+            return False
+        return bool(hostname) and hostname.lower().rstrip(".") in self.allowed_hosts
+
+    def origin_allowed(self, origin_header: str | None) -> bool:
+        if not origin_header:
+            return True
+        origin = origin_header.strip()
+        if origin.lower() == "null":
+            return False
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        hostname = parsed.hostname.lower().rstrip(".")
+        if self.allowed_hosts and hostname not in self.allowed_hosts:
+            return False
+        if self.allowed_origins:
+            try:
+                normalized = _normalize_origin(origin)
+            except ValueError:
+                return False
+            if normalized not in self.allowed_origins:
+                return False
+        return bool(self.allowed_hosts or self.allowed_origins)
+
+    def _is_trusted_proxy(self, address: str) -> bool:
+        ip = self._parse_ip(address)
+        if ip is None:
+            return False
+        return any(ip in network for network in self.trusted_proxies)
+
+    @staticmethod
+    def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        cleaned = value.strip().split("%", 1)[0]
+        try:
+            return ipaddress.ip_address(cleaned)
+        except ValueError:
+            return None
+
+    def _client_ip(
+        self,
+        peer_address: str,
+        forwarded_for: str | None,
+    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        peer = self._parse_ip(peer_address)
+        if peer is None:
+            return None
+        chain = [peer]
+        if forwarded_for and self.trusted_proxies and self._is_trusted_proxy(peer_address):
+            forwarded = [self._parse_ip(part) for part in forwarded_for.split(",")]
+            if all(item is not None for item in forwarded):
+                chain = [item for item in forwarded if item is not None] + chain
+        # Walk from the trusted proxy toward the client; the first address not
+        # belonging to a trusted proxy is the effective client.
+        for candidate in reversed(chain):
+            if not any(candidate in network for network in self.trusted_proxies):
+                return candidate
+        return chain[0]
+
+    def ip_allowed(self, peer_address: str, forwarded_for: str | None) -> bool:
+        if not self.allowed_ips:
+            return True
+        client = self._client_ip(peer_address, forwarded_for)
+        if client is None:
+            return False
+        return any(client in network for network in self.allowed_ips)
+
+    def check(
+        self,
+        path: str,
+        *,
+        host_header: str | None,
+        origin_header: str | None,
+        peer_address: str,
+        forwarded_for: str | None,
+    ) -> None:
+        if not path.startswith("/api/") or path == "/api/health":
+            return
+        if not self.host_allowed(host_header):
+            raise ServiceError(
+                403,
+                "forbidden",
+                "API access is not allowed from this host.",
+            )
+        if self.allowed_hosts or self.allowed_origins:
+            if not self.origin_allowed(origin_header):
+                raise ServiceError(
+                    403,
+                    "forbidden",
+                    "API access is not allowed from this origin.",
+                )
+        if not self.ip_allowed(peer_address, forwarded_for):
+            raise ServiceError(
+                403,
+                "forbidden",
+                "API access is not allowed from this address.",
+            )
+
+
 _CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -147,10 +348,12 @@ class PokaHTTPServer(ThreadingHTTPServer):
         *,
         static_dir: Path = STATIC_DIR,
         quiet: bool = False,
+        access_control: AccessControl | None = None,
     ) -> None:
         self.service = service
         self.static_dir = Path(static_dir)
         self.quiet = quiet
+        self.access_control = access_control or AccessControl()
         super().__init__(server_address, PokaRequestHandler)
 
 
@@ -288,9 +491,20 @@ class PokaRequestHandler(BaseHTTPRequestHandler):
         # _send_bytes suppresses the body for HEAD while keeping Content-Length.
         self._handle_get()
 
+    def _enforce_access(self, path: str) -> None:
+        access_control = getattr(self.server, "access_control", AccessControl())
+        access_control.check(
+            path,
+            host_header=self.headers.get("Host"),
+            origin_header=self.headers.get("Origin"),
+            peer_address=str(self.client_address[0]),
+            forwarded_for=self.headers.get("X-Forwarded-For"),
+        )
+
     def _handle_get(self) -> None:
         path = urlsplit(self.path).path
         try:
+            self._enforce_access(path)
             if path == "/api/health":
                 self._send_json(200, {"status": "ok"})
                 return
@@ -331,6 +545,7 @@ class PokaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         try:
+            self._enforce_access(path)
             if path == "/api/games":
                 payload = self._read_json()
                 snapshot = self._service.create_game(payload)
@@ -374,6 +589,7 @@ def create_server(
     quiet: bool = False,
     ppo_loader: Any = None,
     releases_client: Any = None,
+    access_control: AccessControl | None = None,
 ) -> PokaHTTPServer:
     """Create a configured server without starting its event loop."""
 
@@ -385,8 +601,14 @@ def create_server(
             ppo_loader=ppo_loader,
             releases_client=releases_client,
         )
+    if access_control is None:
+        access_control = AccessControl.from_env()
     return PokaHTTPServer(
-        (host, port), service, static_dir=Path(static_dir), quiet=quiet
+        (host, port),
+        service,
+        static_dir=Path(static_dir),
+        quiet=quiet,
+        access_control=access_control,
     )
 
 
@@ -450,9 +672,17 @@ def main(argv: list[str] | None = None) -> int:
         github_repo=args.github_repo, cache_dir=args.cache_dir, device=args.device
     )
     try:
+        access_control = AccessControl.from_env()
         server = create_server(
-            args.host, args.port, service=service, quiet=args.quiet
+            args.host,
+            args.port,
+            service=service,
+            quiet=args.quiet,
+            access_control=access_control,
         )
+    except ValueError as exc:
+        print(f"Invalid API access configuration: {exc}", file=sys.stderr)
+        return 1
     except OSError as exc:
         print(
             f"Could not start the server on {args.host}:{args.port}: {exc}",
@@ -475,6 +705,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if models_info.get("models_error"):
         print(f"  Model feed: unavailable ({models_info['models_error']})")
+    if access_control.active:
+        hosts = ", ".join(sorted(access_control.allowed_hosts)) or "any"
+        networks = ", ".join(str(n) for n in access_control.allowed_ips) or "any"
+        print(f"  API allow : hosts={hosts}; ips={networks}")
     print("  Stop      : Ctrl+C")
     sys.stdout.flush()
 

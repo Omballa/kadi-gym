@@ -34,7 +34,7 @@ from web.game_service import (
     ReleaseSourceError,
     ServiceError,
 )
-from web.server import STATIC_DIR, create_server, load_env_file
+from web.server import STATIC_DIR, AccessControl, create_server, load_env_file
 
 _MISSING = object()
 NORMAL_RANKS = {"4", "5", "6", "7", "9", "10"}
@@ -52,8 +52,12 @@ def _sha256_digest(payload: bytes) -> str:
 
 
 @contextlib.contextmanager
-def running_server(service: GameService) -> Iterator[tuple[Any, str]]:
-    server = create_server("127.0.0.1", 0, service=service, quiet=True)
+def running_server(
+    service: GameService, **server_kwargs: Any
+) -> Iterator[tuple[Any, str]]:
+    server = create_server(
+        "127.0.0.1", 0, service=service, quiet=True, **server_kwargs
+    )
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
     )
@@ -1040,6 +1044,127 @@ def test_env_file_loading_does_not_override_deployment_env(
             "POKA_TEST_EXISTING",
         ):
             os.environ.pop(key, None)
+
+
+def test_api_access_allowlist_for_host_and_origin(tmp_path: Path) -> None:
+    service = GameService(
+        releases_client=_FakeReleasesClient(), cache_dir=tmp_path / "cache"
+    )
+    control = AccessControl(allowed_hosts=frozenset({"kadi.example.com"}))
+    with running_server(service, access_control=control) as (_, base):
+        status, body, _, _ = request(
+            base, "GET", "/api/models", headers={"Host": "kadi.example.com"}
+        )
+        assert status == 200, body
+
+        status, body, _, _ = request(base, "GET", "/api/models")
+        assert status == 403, body
+        assert body["error"]["code"] == "forbidden"
+
+        status, body, _, _ = request(
+            base,
+            "POST",
+            "/api/games",
+            {"model_id": "heuristic", "opponents": 1, "seed": 1},
+            headers={
+                "Host": "kadi.example.com",
+                "Origin": "https://evil.example",
+            },
+        )
+        assert status == 403, body
+        assert body["error"]["code"] == "forbidden"
+
+        status, body, _, _ = request(
+            base,
+            "POST",
+            "/api/games",
+            {"model_id": "heuristic", "opponents": 1, "seed": 1},
+            headers={
+                "Host": "kadi.example.com",
+                "Origin": "https://kadi.example.com",
+            },
+        )
+        assert status == 201, body
+
+        # Health checks and static assets are not blocked.
+        status, body, _, _ = request(base, "GET", "/api/health")
+        assert status == 200 and body == {"status": "ok"}
+        status, _, _, _ = request(base, "GET", "/")
+        assert status == 200
+
+
+def test_api_access_allowlist_for_ip_and_trusted_proxy(tmp_path: Path) -> None:
+    service = GameService(
+        releases_client=_FakeReleasesClient(), cache_dir=tmp_path / "cache"
+    )
+    import ipaddress
+
+    control = AccessControl(
+        allowed_ips=(ipaddress.ip_network("203.0.113.10/32"),),
+        trusted_proxies=(ipaddress.ip_network("127.0.0.1/32"),),
+    )
+    with running_server(service, access_control=control) as (_, base):
+        status, body, _, _ = request(base, "GET", "/api/models")
+        assert status == 403, body
+        assert body["error"]["code"] == "forbidden"
+
+        status, body, _, _ = request(
+            base,
+            "GET",
+            "/api/models",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert status == 200, body
+
+        status, body, _, _ = request(
+            base,
+            "GET",
+            "/api/models",
+            headers={"X-Forwarded-For": "198.51.100.7"},
+        )
+        assert status == 403, body
+
+        status, body, _, _ = request(base, "GET", "/api/health")
+        assert status == 200 and body == {"status": "ok"}
+
+    untrusted_proxy = AccessControl(
+        allowed_ips=(ipaddress.ip_network("203.0.113.10/32"),)
+    )
+    with running_server(service, access_control=untrusted_proxy) as (_, base):
+        status, body, _, _ = request(
+            base,
+            "GET",
+            "/api/models",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert status == 403, body
+
+
+def test_access_control_parses_environment_allowlists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "POKA_ALLOWED_HOSTS",
+        "https://Kadi.Example.com, www.kadi.example.com:443",
+    )
+    monkeypatch.setenv("POKA_ALLOWED_ORIGINS", "https://kadi.example.com")
+    monkeypatch.setenv("POKA_ALLOWED_IPS", "203.0.113.10, 198.51.100.0/24")
+    monkeypatch.setenv("POKA_TRUSTED_PROXIES", "10.0.0.0/8")
+    control = AccessControl.from_env()
+    assert control.allowed_hosts == frozenset(
+        {"kadi.example.com", "www.kadi.example.com"}
+    )
+    assert control.allowed_origins == frozenset({"https://kadi.example.com"})
+    assert len(control.allowed_ips) == 2
+    assert len(control.trusted_proxies) == 1
+    assert control.host_allowed("kadi.example.com:8443")
+    assert not control.host_allowed("evil.example")
+    assert control.origin_allowed("https://kadi.example.com")
+    assert not control.origin_allowed("https://evil.example")
+
+    monkeypatch.setenv("POKA_ALLOWED_IPS", "not-an-ip")
+    with pytest.raises(ValueError, match="Invalid POKA_ALLOWED_IPS"):
+        AccessControl.from_env()
 
 
 # ---------------------------------------------------------------------------

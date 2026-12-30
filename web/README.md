@@ -59,6 +59,18 @@ git and Docker; never commit them. For deployment:
 - Do not bake `.env` into a Docker image; pass secrets at runtime with
   `docker run --env-file .env ...` or your platform's secret manager.
 - Terminate TLS at a reverse proxy/load balancer in front of the container.
+- Restrict API access with the allowlists in `.env` / deployment env:
+  - `POKA_ALLOWED_HOSTS=yourdomain.com,www.yourdomain.com` allows only those
+    `Host` values and matching browser `Origin` hosts for `/api/*`.
+  - `POKA_ALLOWED_ORIGINS=https://yourdomain.com` additionally pins exact
+    browser origins (scheme + host + port).
+  - `POKA_ALLOWED_IPS=203.0.113.10` (or CIDRs) enforces network-level client IP
+    filtering. Behind a reverse proxy, also set `POKA_TRUSTED_PROXIES` to the
+    proxy IP/CIDR so `X-Forwarded-For` is read only from trusted hops.
+  - `/api/health` remains open so container/platform health checks keep working;
+    requests without a configured allowlist are allowed (set at least
+    `POKA_ALLOWED_HOSTS` and/or `POKA_ALLOWED_IPS` in production). Rejected API
+    requests return `403 forbidden`.
 - The server validates release download URLs to HTTPS GitHub hosts, only sends
   the token to GitHub hosts, strips `Authorization` across redirects, and
   verifies SHA-256 release asset digests when GitHub provides them.
@@ -191,7 +203,9 @@ single source of truth: the web service only calls
   `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy` and
   `no-store`/`no-cache` headers. Static file serving is confined to
   `web/static/`, request bodies are capped at 64 KiB, and game ids use
-  unguessable random tokens.
+  unguessable random tokens. `/api/*` (except `/api/health`) can be restricted
+  to configured host/origin names and client IPs/CIDRs; invalid allowlist
+  configuration fails at startup instead of silently disabling protection.
 - Secret handling: `.env` files are excluded from git and Docker builds, local
   env loading never overrides deployment env vars, and the GitHub token is only
   attached to HTTPS GitHub requests (never cross-host redirects or the browser).
