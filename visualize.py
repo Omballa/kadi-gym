@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html
 import json
 import math
@@ -31,6 +32,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from metric_guide import METRIC_GUIDE
 
 PALETTE = (
     "#E8BC26",
@@ -106,6 +109,8 @@ class EvalRun:
     mean_episode_moves: float
     ci_low: float
     ci_high: float
+    model_path: str | None = None
+    model_sha256: str | None = None
 
     @property
     def matchup(self) -> str:
@@ -238,6 +243,18 @@ def load_eval_summary(path: Path) -> EvalRun:
     mean_moves = _parse_float(data.get("mean_episode_moves"))
     if mean_moves is None:
         mean_moves = _parse_float(data.get("mean_moves")) or 0.0
+    model_path_raw = data.get("model_path")
+    model_path = (
+        str(model_path_raw)
+        if isinstance(model_path_raw, str) and model_path_raw.strip()
+        else None
+    )
+    model_sha_raw = data.get("model_sha256")
+    model_sha256 = (
+        str(model_sha_raw)
+        if isinstance(model_sha_raw, str) and model_sha_raw.strip()
+        else None
+    )
 
     return EvalRun(
         path=path,
@@ -257,6 +274,8 @@ def load_eval_summary(path: Path) -> EvalRun:
         mean_episode_moves=mean_moves,
         ci_low=ci_low,
         ci_high=ci_high,
+        model_path=model_path,
+        model_sha256=model_sha256,
     )
 
 
@@ -937,6 +956,25 @@ TRAINING_CHARTS: tuple[tuple[str, str, str, list[tuple[str, str]], ChartOptions]
         [("poka/total_episodes", "Total episodes")],
         {"y_zero": True},
     ),
+    (
+        "eval_win_rates",
+        "Held-out evaluation outcome rates (fixed seeds)",
+        "Rate",
+        [
+            ("eval/win_rate", "Win"),
+            ("eval/loss_rate", "Loss"),
+            ("eval/draw_rate", "Draw"),
+            ("eval/truncation_rate", "Truncated"),
+        ],
+        {"y_min": 0.0, "y_max": 1.0, "percent": True},
+    ),
+    (
+        "eval_mean_reward",
+        "Held-out evaluation mean reward",
+        "Reward",
+        [("eval/mean_reward", "Mean reward")],
+        {"y_zero": True},
+    ),
 )
 
 
@@ -1192,10 +1230,17 @@ def _eval_table(evals: Sequence[EvalRun]) -> str:
     header = (
         "<tr><th>Model</th><th>Matchup</th><th>Episodes</th>"
         "<th>Win rate (95% CI)</th><th>Loss</th><th>Draw</th>"
-        "<th>Truncated</th><th>Mean reward</th><th>Mean moves</th></tr>"
+        "<th>Truncated</th><th>Mean reward</th><th>Mean moves</th>"
+        "<th>Model identity</th></tr>"
     )
     rows: list[str] = []
     for item in evals:
+        identity_parts: list[str] = []
+        if item.model_path:
+            identity_parts.append(item.model_path)
+        if item.model_sha256:
+            identity_parts.append(f"sha256:{item.model_sha256[:12]}")
+        identity = " · ".join(identity_parts) if identity_parts else "—"
         rows.append(
             "<tr>"
             f"<td>{_esc(item.model)}</td>"
@@ -1209,9 +1254,148 @@ def _eval_table(evals: Sequence[EvalRun]) -> str:
             f"<td>{_fmt_percent(item.truncation_rate)}</td>"
             f"<td>{item.mean_reward:+.3f}</td>"
             f"<td>{item.mean_episode_moves:,.1f}</td>"
+            f"<td class=\"dim\">{_esc(identity)}</td>"
             "</tr>"
         )
     return f'<table class="data">{header}{"".join(rows)}</table>'
+
+
+def _file_sha256(path: str) -> str | None:
+    candidate = Path(path)
+    if not candidate.is_file():
+        return None
+    try:
+        digest = hashlib.sha256()
+        with candidate.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _eval_identity_warnings(evals: Sequence[EvalRun]) -> list[str]:
+    warnings: list[str] = []
+    names_by_hash: dict[str, set[str]] = {}
+    hashes_by_name: dict[str, set[str]] = {}
+    for item in evals:
+        if item.model_sha256:
+            names_by_hash.setdefault(item.model_sha256, set()).add(item.model)
+            hashes_by_name.setdefault(item.model, set()).add(item.model_sha256)
+        if item.model_path and item.model_sha256:
+            current = _file_sha256(item.model_path)
+            if current is not None and current != item.model_sha256:
+                warnings.append(
+                    f"Stale evaluation: {item.path.name} references "
+                    f"{item.model} with hash {item.model_sha256[:12]}…, but the "
+                    f"current file at {item.model_path} has hash {current[:12]}…."
+                )
+    for digest, names in names_by_hash.items():
+        if len(names) > 1:
+            warnings.append(
+                "Different model names share identical weights "
+                f"(sha256 {digest[:12]}…): {', '.join(sorted(names))}."
+            )
+    for name, digests in hashes_by_name.items():
+        if len(digests) > 1:
+            warnings.append(
+                f"Model name '{name}' was evaluated with {len(digests)} "
+                "different weight hashes; one of the evaluations is stale."
+            )
+    return sorted(set(warnings))
+
+
+def _warnings_section(warnings: Sequence[str]) -> str:
+    if not warnings:
+        return ""
+    items = "".join(f"<li>{_esc(warning)}</li>" for warning in warnings)
+    return (
+        '<section class="panel warnings"><h3>Artifact warnings</h3>'
+        f"<ul>{items}</ul></section>"
+    )
+
+
+def _analysis_section(analysis: dict[str, Any]) -> str:
+    verdict = str(analysis.get("verdict", "")).strip()
+    findings = analysis.get("findings", [])
+    parts: list[str] = ['<h2>Analysis and recommendations</h2>']
+    if verdict:
+        parts.append(f'<p class="lead">{_esc(verdict)}</p>')
+    if isinstance(findings, list) and findings:
+        rows: list[str] = []
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            severity = str(finding.get("severity", "info"))
+            rows.append(
+                "<tr>"
+                f"<td><span class=\"badge {_esc(severity)}\">{_esc(severity.upper())}</span></td>"
+                f"<td><strong>{_esc(finding.get('title', ''))}</strong>"
+                f"<div class=\"dim\">{_esc(finding.get('evidence', ''))}</div></td>"
+                f"<td>{_esc(finding.get('likely_cause', ''))}</td>"
+                f"<td>{_esc(finding.get('recommendation', ''))}</td>"
+                f"<td>{_esc(finding.get('affects', ''))}</td>"
+                "</tr>"
+            )
+        if rows:
+            parts.append(
+                '<table class="data guide"><tr><th>Severity</th>'
+                "<th>Finding / evidence</th><th>Likely cause</th>"
+                "<th>Recommended change</th><th>What it affects</th></tr>"
+                + "".join(rows)
+                + "</table>"
+            )
+    probes = analysis.get("probes", [])
+    if isinstance(probes, list) and probes:
+        probe_rows: list[str] = []
+        for probe in probes:
+            if not isinstance(probe, dict):
+                continue
+            metrics = probe.get("metrics", {})
+            probe_rows.append(
+                "<tr>"
+                f"<td>{_esc(probe.get('model', ''))}</td>"
+                f"<td>{_esc(probe.get('players', ''))}P vs {_esc(probe.get('opponent', ''))}</td>"
+                f"<td>{_esc(probe.get('episodes', ''))}</td>"
+                f"<td>{_fmt_percent(float(probe.get('win_rate', 0.0)))}</td>"
+                f"<td>{_fmt_percent(float(metrics.get('voluntary_pick_rate', 0.0)))}</td>"
+                f"<td>{_fmt_percent(float(metrics.get('ace_nullify_rate', 0.0)))}</td>"
+                f"<td>{_fmt_percent(float(metrics.get('penalty_pick_rate', 0.0)))}</td>"
+                "</tr>"
+            )
+        if probe_rows:
+            parts.append(
+                "<h3>Behaviour probe summary</h3>"
+                '<table class="data"><tr><th>Model</th><th>Matchup</th>'
+                "<th>Episodes</th><th>Win</th><th>Voluntary pick</th>"
+                "<th>Ace nullify rate</th><th>Penalty pick rate</th></tr>"
+                + "".join(probe_rows)
+                + "</table>"
+            )
+    if len(parts) == 1:
+        return ""
+    return "".join(parts)
+
+
+def _metric_guide_table() -> str:
+    rows = "".join(
+        "<tr>"
+        f"<td><code>{_esc(item['metric'])}</code></td>"
+        f"<td>{_esc(item['meaning'])}</td>"
+        f"<td>{_esc(item['healthy'])}</td>"
+        f"<td>{_esc(item['warning'])}</td>"
+        f"<td>{_esc(item['change'])}</td>"
+        f"<td>{_esc(item['affects'])}</td>"
+        "</tr>"
+        for item in METRIC_GUIDE
+    )
+    return (
+        '<table class="data guide"><tr><th>Metric</th><th>What it means</th>'
+        "<th>Healthy / expected</th><th>Warning signs</th>"
+        "<th>What to change to improve</th><th>What it affects</th></tr>"
+        + rows
+        + "</table>"
+    )
 
 
 def _chart_section(charts: Sequence[Chart]) -> str:
@@ -1229,6 +1413,7 @@ def build_html_report(
     charts: Sequence[Chart],
     *,
     title: str = "Poka RL Training Report",
+    analysis: dict[str, Any] | None = None,
 ) -> str:
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
     cards = "".join(
@@ -1241,9 +1426,19 @@ def build_html_report(
     eval_charts = [chart for chart in charts if chart.key.startswith("eval_")]
     train_charts = [chart for chart in charts if chart.key.startswith("train_")]
 
+
     sections: list[str] = []
     if cards:
         sections.append(f'<div class="stats">{cards}</div>')
+
+    identity_warnings = _eval_identity_warnings(evals)
+    if identity_warnings:
+        sections.append(_warnings_section(identity_warnings))
+
+    if analysis is not None:
+        analysis_html = _analysis_section(analysis)
+        if analysis_html:
+            sections.append(analysis_html)
 
     if evals:
         sections.append(
@@ -1286,6 +1481,14 @@ Values around 0.05-0.2 are typical; persistent values near 0 or &gt; 0.4
 warrant a look at the learning rate.</li>
 </ul>
 </section>"""
+        )
+
+    if evals or runs or analysis is not None:
+        sections.append(
+            "<h2>Metric guide</h2>"
+            '<p class="lead">What each metric means, what to change to improve '
+            "it, and what else that change affects.</p>"
+            + _metric_guide_table()
         )
 
     if not evals and not runs:
@@ -1368,6 +1571,22 @@ code {{
 .notes ul {{ margin: 0; padding-left: 20px; color: var(--dim); font-size: 14px; }}
 .notes li {{ margin-bottom: 6px; }}
 .notes strong {{ color: var(--text); }}
+.warnings {{ margin: 14px 0; border-color: #a16207; }}
+.warnings h3 {{ color: #fbbf24; }}
+.warnings ul {{ margin: 0; padding-left: 20px; color: var(--text); font-size: 13.5px; }}
+.warnings li {{ margin-bottom: 6px; }}
+.badge {{
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}}
+.badge.bad {{ background: rgba(221, 65, 130, 0.22); color: #ff8fbe; }}
+.badge.warn {{ background: rgba(245, 158, 11, 0.22); color: #fbbf24; }}
+.badge.info {{ background: rgba(102, 196, 234, 0.2); color: #7dd3fc; }}
+.badge.good {{ background: rgba(114, 188, 60, 0.22); color: #a3e635; }}
 table.data {{
   width: 100%;
   border-collapse: collapse;
@@ -1385,6 +1604,12 @@ table.data th, table.data td {{
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }}
+table.data.guide th, table.data.guide td {{
+  white-space: normal;
+  vertical-align: top;
+  min-width: 110px;
+}}
+table.data.guide td:first-child {{ min-width: 150px; }}
 table.data th {{ color: var(--dim); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }}
 table.data tr:last-child td {{ border-bottom: none; }}
 .dim {{ color: var(--dim); font-weight: 400; }}
@@ -1451,6 +1676,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="Poka RL Training Report",
         help="report title",
     )
+    parser.add_argument(
+        "--analysis-json",
+        default=None,
+        help="optional analyze.py JSON output to embed findings/probes",
+    )
     return parser.parse_args(argv)
 
 
@@ -1461,12 +1691,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     default_evals = sorted(reports_dir.glob("eval*.json"))
 
     if args.logs is None:
-        log_inputs = default_logs if default_logs[0].exists() else []
+        log_inputs = (
+            default_logs
+            if args.evals is None and default_logs[0].exists()
+            else []
+        )
     else:
         log_inputs = [Path(raw) for raw in args.logs]
 
     if args.evals is None:
-        eval_inputs = default_evals
+        eval_inputs = default_evals if args.logs is None else []
     else:
         eval_inputs = [Path(raw) for raw in args.evals]
 
@@ -1486,7 +1720,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Could not read evaluation summary: {exc}")
             return 1
 
-    if not runs and not evals:
+    analysis: dict[str, Any] | None = None
+    if args.analysis_json:
+        try:
+            loaded = json.loads(Path(args.analysis_json).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                analysis = loaded
+            else:
+                print(f"Analysis JSON is not an object: {args.analysis_json}")
+                return 1
+        except (OSError, ValueError) as exc:
+            print(f"Could not read analysis JSON: {exc}")
+            return 1
+
+    if not runs and not evals and analysis is None:
         print(
             "No training logs or evaluation summaries found. Provide --logs "
             "and/or --eval paths."
@@ -1504,7 +1751,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             chart.svg_standalone, encoding="utf-8"
         )
 
-    report_html = build_html_report(runs, evals, charts, title=args.title)
+    report_html = build_html_report(
+        runs, evals, charts, title=args.title, analysis=analysis
+    )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(report_html, encoding="utf-8")

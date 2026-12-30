@@ -13,7 +13,19 @@ Range                                 Meaning
 ====================================  =====
 
 The observation is a flat float32 vector.  It never contains opponents' card
-identities or the order of the draw pile.
+identities, hidden card locations, or the order of the draw pile.
+
+Two observation schemas are supported:
+
+``v1`` (183 features)
+    The original compact encoding.  Retained so existing ``models/*.zip``
+    archives trained under ``v1`` remain evaluable and playable.
+
+``v2`` (283 features, default)
+    Everything in ``v1`` plus public discard contents, unseen-card counts
+    (full deck minus the agent's hand and public discard), hand composition,
+    active-target match counts and legal-action counts.  These are derived
+    from public information and the agent's own hand only.
 """
 
 from __future__ import annotations
@@ -23,6 +35,7 @@ import numpy as np
 from .cards import (
     ACE_CARDS,
     ACE_INDEX,
+    ALL_CARDS,
     CARD_TO_INDEX,
     NON_ACE_CARDS,
     NON_ACE_INDEX,
@@ -140,7 +153,7 @@ _RANK_INDEX_BY_VALUE: dict[Rank, int] = {
 _COLOR_INDEX: dict[Color, int] = {Color.RED: 0, Color.BLACK: 1}
 _PHASE_INDEX: dict[Phase, int] = {phase: i for i, phase in enumerate(PHASES)}
 
-# Offsets in the flat observation vector.
+# Offsets in the flat observation vector (shared prefix for v1 and v2).
 _HAND_OFF = 0
 _HAND_COUNTS_OFF = _HAND_OFF + NUM_CARDS
 _CURRENT_PLAYER_OFF = _HAND_COUNTS_OFF + MAX_PLAYERS
@@ -161,24 +174,68 @@ _TURN_REVERSALS_OFF = _TURN_JUMPS_OFF + 1
 _DRAW_COUNT_OFF = _TURN_REVERSALS_OFF + 1
 _DISCARD_COUNT_OFF = _DRAW_COUNT_OFF + 1
 _PLAYER_COUNT_OFF = _DISCARD_COUNT_OFF + 1
-_WIN_FLAGS_OFF = _PLAYER_COUNT_OFF + NUM_PLAYER_COUNTS
+# The last shared-prefix offset is the where v1 places its win flags.
+_WIN_FLAGS_OFF = _PLAYER_COUNT_OFF + NUM_PLAYER_COUNTS  # 180
 
-OBSERVATION_SIZE = _WIN_FLAGS_OFF + NUM_WIN_FLAGS  # 183
+# v1 layout.
+OBSERVATION_SIZE_V1 = _WIN_FLAGS_OFF + NUM_WIN_FLAGS  # 183
 
-assert OBSERVATION_SIZE == 183
+# v2 additions (after the shared 180-feature prefix).
+_DISCARD_CONTENTS_OFF = _WIN_FLAGS_OFF
+_UNSEEN_RANK_OFF = _DISCARD_CONTENTS_OFF + NUM_CARDS
+_UNSEEN_SUIT_OFF = _UNSEEN_RANK_OFF + NUM_RANKS
+_HAND_SUIT_OFF = _UNSEEN_SUIT_OFF + NUM_SUITS
+_HAND_RANK_OFF = _HAND_SUIT_OFF + NUM_SUITS
+_MATCH_SUIT_OFF = _HAND_RANK_OFF + NUM_RANKS
+_MATCH_RANK_OFF = _MATCH_SUIT_OFF + 1
+_MATCH_COLOR_OFF = _MATCH_RANK_OFF + 1
+_PENALTY_CARDS_OFF = _MATCH_COLOR_OFF + 1
+_ACES_OFF = _PENALTY_CARDS_OFF + 1
+_NORMALS_OFF = _ACES_OFF + 1
+_QUESTIONS_OFF = _NORMALS_OFF + 1
+_JACK_KINGS_OFF = _QUESTIONS_OFF + 1
+_LEGAL_ACTIONS_OFF = _JACK_KINGS_OFF + 1
+_PICK_LEGAL_OFF = _LEGAL_ACTIONS_OFF + 1
+_WIN_FLAGS_OFF_V2 = _PICK_LEGAL_OFF + 1
+
+OBSERVATION_SIZE_V2 = _WIN_FLAGS_OFF_V2 + NUM_WIN_FLAGS  # 283
+
+OBSERVATION_VERSION = 2
+OBSERVATION_VERSIONS = (1, 2)
+OBSERVATION_SIZE = OBSERVATION_SIZE_V2
+OBSERVATION_SIZE_BY_VERSION: dict[int, int] = {
+    1: OBSERVATION_SIZE_V1,
+    2: OBSERVATION_SIZE_V2,
+}
+
+assert OBSERVATION_SIZE_V1 == 183
+assert OBSERVATION_SIZE_V2 == 283
 
 
-def encode_observation(state: GameState, agent: int = 0) -> np.ndarray:
-    """Encode public information and the agent's own hand.
+def observation_size(version: int = OBSERVATION_VERSION) -> int:
+    """Return the flat observation size for an encoding version."""
 
-    The agent's hand is a multi-hot vector.  Opponents contribute only hand
-    counts.  The draw pile contributes only its size, never its order.
-    """
+    if version not in OBSERVATION_SIZE_BY_VERSION:
+        raise ValueError(f"Unknown observation encoding version: {version}")
+    return OBSERVATION_SIZE_BY_VERSION[version]
 
-    if not 0 <= agent < state.num_players:
-        raise ValueError("agent must be a valid player index")
 
-    obs = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
+def observation_version_for_size(size: int) -> int:
+    """Map an observation vector length back to its schema version."""
+
+    for version, expected in OBSERVATION_SIZE_BY_VERSION.items():
+        if int(size) == expected:
+            return version
+    raise ValueError(
+        f"Unknown observation size {size}; supported sizes are "
+        f"{OBSERVATION_SIZE_BY_VERSION}"
+    )
+
+
+def _encode_shared_prefix(
+    obs: np.ndarray, state: GameState, agent: int
+) -> None:
+    """Encode the 180 features shared by v1 and v2."""
 
     # Agent hand.
     for card in state.hands[agent]:
@@ -245,20 +302,161 @@ def encode_observation(state: GameState, agent: int = 0) -> np.ndarray:
 
     obs[_PLAYER_COUNT_OFF + (state.num_players - 2)] = 1.0
 
+
+def _encode_win_flags(
+    obs: np.ndarray, state: GameState, agent: int, offset: int
+) -> None:
     if state.winner is not None:
         if state.winner == agent:
-            obs[_WIN_FLAGS_OFF] = 1.0
+            obs[offset] = 1.0
         else:
-            obs[_WIN_FLAGS_OFF + 1] = 1.0
+            obs[offset + 1] = 1.0
     elif state.is_draw:
-        obs[_WIN_FLAGS_OFF + 2] = 1.0
+        obs[offset + 2] = 1.0
 
+
+def _encode_v2_extensions(
+    obs: np.ndarray, state: GameState, agent: int
+) -> None:
+    """Encode public-information and derived features added in v2."""
+
+    # Public discard pile contents (includes the physical top card).  The
+    # actual cards in the discard are visible to every player.
+    for card in state.discard_pile:
+        obs[_DISCARD_CONTENTS_OFF + CARD_TO_INDEX[card]] = 1.0
+
+    hand = state.hands[agent]
+    known = set(hand) | set(state.discard_pile)
+
+    # Unseen card counts by rank and suit.  This is the full deck minus the
+    # agent's own hand and public discard; it depends only on public/known
+    # information, never on how the remaining cards are split between
+    # opponents' hands and the draw pile.
+    unseen_rank = [0] * NUM_RANKS
+    unseen_suit = [0] * NUM_SUITS
+    for card in ALL_CARDS:
+        if card in known:
+            continue
+        unseen_rank[_RANK_INDEX_BY_VALUE[card.rank]] += 1
+        if card.suit is not None:
+            unseen_suit[_SUIT_INDEX_BY_VALUE[card.suit]] += 1
+
+    for index, count in enumerate(unseen_rank):
+        # 4 copies of each ordinary rank, 2 jokers.
+        capacity = 2.0 if RANK_ENCODING[index] is Rank.JOKER else 4.0
+        obs[_UNSEEN_RANK_OFF + index] = min(count / capacity, 1.0)
+    for index, count in enumerate(unseen_suit):
+        obs[_UNSEEN_SUIT_OFF + index] = min(count / 13.0, 1.0)
+
+    # Own-hand composition by suit and rank.
+    hand_suit = [0] * NUM_SUITS
+    hand_rank = [0] * NUM_RANKS
+    for card in hand:
+        hand_rank[_RANK_INDEX_BY_VALUE[card.rank]] += 1
+        if card.suit is not None:
+            hand_suit[_SUIT_INDEX_BY_VALUE[card.suit]] += 1
+    for index, count in enumerate(hand_suit):
+        obs[_HAND_SUIT_OFF + index] = min(count / 13.0, 1.0)
+    for index, count in enumerate(hand_rank):
+        capacity = 2.0 if RANK_ENCODING[index] is Rank.JOKER else 4.0
+        obs[_HAND_RANK_OFF + index] = min(count / capacity, 1.0)
+
+    # Match counts against the active target.
+    match_suit = (
+        sum(1 for card in hand if card.suit == state.active_suit)
+        if state.active_suit is not None
+        else 0
+    )
+    match_rank = (
+        sum(1 for card in hand if card.rank == state.active_rank)
+        if state.active_rank is not None
+        else 0
+    )
+    match_color = (
+        sum(1 for card in hand if card.color == state.active_color)
+        if state.active_color is not None
+        else 0
+    )
+    obs[_MATCH_SUIT_OFF] = min(match_suit / 13.0, 1.0)
+    obs[_MATCH_RANK_OFF] = min(
+        match_rank / (2.0 if state.active_rank is Rank.JOKER else 4.0), 1.0
+    )
+    obs[_MATCH_COLOR_OFF] = min(match_color / 27.0, 1.0)
+
+    # Hand composition summaries with natural maximum-normalisation.
+    obs[_PENALTY_CARDS_OFF] = min(
+        sum(1 for card in hand if card.is_penalty) / 10.0, 1.0
+    )
+    obs[_ACES_OFF] = min(sum(1 for card in hand if card.is_ace) / 4.0, 1.0)
+    obs[_NORMALS_OFF] = min(
+        sum(1 for card in hand if card.is_normal) / 24.0, 1.0
+    )
+    obs[_QUESTIONS_OFF] = min(
+        sum(1 for card in hand if card.is_question) / 8.0, 1.0
+    )
+    obs[_JACK_KINGS_OFF] = min(
+        sum(
+            1
+            for card in hand
+            if card.rank in (Rank.JACK, Rank.KING)
+        )
+        / 8.0,
+        1.0,
+    )
+
+    moves = legal_moves(state)
+    obs[_LEGAL_ACTIONS_OFF] = min(len(moves) / ACTION_SPACE_SIZE, 1.0)
+    obs[_PICK_LEGAL_OFF] = 1.0 if any(isinstance(move, Pick) for move in moves) else 0.0
+
+
+def encode_observation_v1(state: GameState, agent: int = 0) -> np.ndarray:
+    """Encode the original 183-feature observation (schema v1)."""
+
+    if not 0 <= agent < state.num_players:
+        raise ValueError("agent must be a valid player index")
+    obs = np.zeros(OBSERVATION_SIZE_V1, dtype=np.float32)
+    _encode_shared_prefix(obs, state, agent)
+    _encode_win_flags(obs, state, agent, _WIN_FLAGS_OFF)
+    return obs
+
+
+def encode_observation(
+    state: GameState,
+    agent: int = 0,
+    *,
+    version: int = OBSERVATION_VERSION,
+) -> np.ndarray:
+    """Encode public information and the agent's own hand.
+
+    The agent's hand is a multi-hot vector.  Opponents contribute only hand
+    counts.  The draw pile contributes only its size, never its order.  In v2
+    the public discard contents and unseen-card aggregates are also included;
+    neither reveals hidden card locations.
+    """
+
+    if version == 1:
+        return encode_observation_v1(state, agent)
+    if version != 2:
+        raise ValueError(f"Unknown observation encoding version: {version}")
+
+    if not 0 <= agent < state.num_players:
+        raise ValueError("agent must be a valid player index")
+
+    obs = np.zeros(OBSERVATION_SIZE_V2, dtype=np.float32)
+    _encode_shared_prefix(obs, state, agent)
+    _encode_v2_extensions(obs, state, agent)
+    _encode_win_flags(obs, state, agent, _WIN_FLAGS_OFF_V2)
     return obs
 
 
 def encode_observation_batch(
-    states: list[GameState], agent: int = 0
+    states: list[GameState],
+    agent: int = 0,
+    *,
+    version: int = OBSERVATION_VERSION,
 ) -> np.ndarray:
     """Stack observations (small convenience for training code)."""
 
-    return np.stack([encode_observation(state, agent) for state in states])
+    return np.stack(
+        [encode_observation(state, agent, version=version) for state in states]
+    )

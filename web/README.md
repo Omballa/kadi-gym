@@ -5,7 +5,7 @@ self-contained and sits alongside the rules engine; it does not change
 `RULES.md`, `QUESTIONS.md`, or any engine module.
 
 - Choose an **opponent model**: Heuristic, Random, Mixed, or any trained
-  MaskablePPO `.zip` found under `models/`.
+  MaskablePPO `.zip` hosted as a GitHub release asset (newest release first).
 - Choose the **number of opponents**: 1, 2, or 3 (for 2–4 players total).
 - Play with clickable cards, automatic bot turns, an Ace suit picker, penalty
   and question indicators, a move history, sound effects, and a result screen.
@@ -34,11 +34,34 @@ selected.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--host` | `127.0.0.1` | Interface to bind. Use `0.0.0.0` to expose on your LAN. |
-| `--port` | `8000` | Port to listen on. |
-| `--models-dir` | `<repo>/models` | Folder scanned recursively for trained `.zip` models. |
-| `--device` | `auto` | Torch device for PPO inference (`cpu`, `cuda`, `auto`, ...). |
+| `--host` | `127.0.0.1` | Interface to bind. Use `0.0.0.0` to expose on your LAN. Also reads `POKA_HOST`. |
+| `--port` | `8000` | Port to listen on. Also reads `PORT`. |
+| `--github-repo` | `Omballa/kadi-gym` | Repository whose GitHub releases host trained `.zip` models. Also reads `POKA_GITHUB_REPO`. |
+| `--cache-dir` | `~/.cache/kadi-gym/models` | Folder where downloaded release models are cached. Also reads `POKA_MODEL_CACHE`. |
+| `--device` | `auto` | Torch device for PPO inference (`cpu`, `cuda`, `auto`, ...). Also reads `POKA_DEVICE`. |
 | `--quiet` | off | Suppress API request logging. |
+
+Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise GitHub API rate limits or read
+private release assets. The token stays on the server and is never sent to the
+browser.
+
+### Secrets and deployment
+
+Copy [`.env.example`](../.env.example) to `.env` for local use, and set real
+secrets in your hosting platform's environment/secret settings when deploying.
+`web/server.py` loads `<repo>/.env` (or `$POKA_ENV_FILE`) on startup, but
+**never overrides variables already present in the process environment**, so
+deployment secrets always take precedence. `.env` and key files are ignored by
+git and Docker; never commit them. For deployment:
+
+- Set `GITHUB_TOKEN` only in server-side environment/secret settings, using a
+  fine-grained, read-only token scoped to the model repository.
+- Do not bake `.env` into a Docker image; pass secrets at runtime with
+  `docker run --env-file .env ...` or your platform's secret manager.
+- Terminate TLS at a reverse proxy/load balancer in front of the container.
+- The server validates release download URLs to HTTPS GitHub hosts, only sends
+  the token to GitHub hosts, strips `Authorization` across redirects, and
+  verifies SHA-256 release asset digests when GitHub provides them.
 
 The page works on desktop and mobile browsers. Games are held in server
 memory for 6 hours (a rolling 200-session cap), and the active game id is kept
@@ -57,35 +80,54 @@ the table or starting a new game clears it.
 | `random` | Random | Uniformly chooses from all legal moves. |
 | `mixed` | Mixed | Each bot seat independently becomes Heuristic (75%) or Random (25%). |
 
-### Trained MaskablePPO models
+### Trained MaskablePPO models (GitHub releases)
 
-Train a model with the existing entry point, for example:
+Trained models are hosted as assets on GitHub releases of
+`Omballa/kadi-gym` (change this with `--github-repo` or `POKA_GITHUB_REPO`).
+Publish a trained `.zip` with the GitHub CLI, for example:
 
 ```bash
-python train.py --players 4 --opponent mixed --timesteps 500000 \
+python train.py --players 2 --opponent mixed --timesteps 500000 \
   --output models/poka_ppo
+
+gh release create kadi_ppo_v1 models/poka_ppo.zip \
+  --title "Kadi PPO Version 1.0" --notes "Initial release."
+# Add another model to an existing release:
+gh release upload kadi_ppo_v1 models/new_model.zip
 ```
 
-`train.py` writes `models/poka_ppo.zip` and `models/poka_ppo.json`. The web
-platform scans the models folder on each `/api/models` request, so **new
-`.zip` files appear after reloading the browser — no server restart needed**.
+The asset download URL has the form
+`https://github.com/Omballa/kadi-gym/releases/download/kadi_ppo_v1/poka_ppo.zip`.
+The web platform does not scan the local `models/` folder.
 
-- A model's public id is `ppo:<path relative to the models folder without
-  .zip>`, e.g. `ppo:poka_ppo` or `ppo:checkpoints/run_3`.
-- Its name is made from the file name (`poka_ppo` → `Poka PPO`).
-- If an adjacent `.json` file exists with keys such as `players`,
-  `opponent`, or `trained_timesteps` / `timesteps`, those details are shown
-  on the model card.
+- `/api/models` lists every `.zip` asset from all non-draft releases,
+  **newest release first** (ordered by release publish time). Within a release,
+  assets are listed alphabetically.
+- A model's public id is `ppo:<release-tag>/<asset-name-without-.zip>`, e.g.
+  `ppo:kadi_ppo_v1/iter3_2p_league_ms2000_best`.
+- Its name is made from the asset file name (`poka_ppo` → `Poka PPO`), and the
+  description shows the release tag.
+- Optional: upload a companion asset named `<asset-name>.json` (for example
+  `poka_ppo.json`) to the same release with keys such as `players`,
+  `opponent`, or `trained_timesteps` / `timesteps`; those details appear on the
+  model card.
+- Model archives are downloaded lazily on first use into the cache folder
+  (`--cache-dir`, `$POKA_MODEL_CACHE`, or `~/.cache/kadi-gym/models`) and
+  reused across games and server restarts. The release catalog is cached for
+  60 seconds, so a newly published release appears after reloading the browser
+  — no server restart needed.
 - Inference uses the same observation encoder and action masks as training
   (`encode_observation`, `action_mask`, `index_to_move`) and selects actions
   with `deterministic=True`. Bots never see other hands or the draw-pile
   order.
-- Loading is lazy and cached per process (keyed by file modification time).
-  The first deal with a PPO model can take several seconds while
-  `sb3-contrib` and Torch are imported; the lobby shows a note when a PPO
-  model is selected and the Deal button displays a spinner.
-- If a file cannot be loaded, the lobby shows the error and the game is not
-  created.
+- Loading is lazy and cached per process (keyed by the cached file's
+  modification time). The first deal with a PPO model can take several seconds
+  while the asset downloads and `sb3-contrib` / Torch are imported; the lobby
+  shows a note when a PPO model is selected and the Deal button displays a
+  spinner.
+- If the release feed cannot be reached, the built-in bots still work and the
+  lobby displays the reason. If an asset cannot be downloaded or loaded, the
+  lobby shows the error and the game is not created.
 - One model is used for all opponent seats. You always play as player `You`
   (seat 0); the first turn is chosen at random as the rules require.
 
@@ -145,9 +187,14 @@ single source of truth: the web service only calls
   back to the state before that request and returns a clear error.
 - All game randomness comes from `random.Random(seed)`. PPO inference is
   deterministic.
-- Responses include `Content-Security-Policy`, `X-Content-Type-Options` and
+- Responses include `Content-Security-Policy`, `X-Content-Type-Options`,
+  `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy` and
   `no-store`/`no-cache` headers. Static file serving is confined to
-  `web/static/`.
+  `web/static/`, request bodies are capped at 64 KiB, and game ids use
+  unguessable random tokens.
+- Secret handling: `.env` files are excluded from git and Docker builds, local
+  env loading never overrides deployment env vars, and the GitHub token is only
+  attached to HTTPS GitHub requests (never cross-host redirects or the browser).
 
 ---
 
@@ -160,7 +207,7 @@ are JSON. Errors use the shape
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Liveness check. |
-| `GET` | `/api/models` | Available models, defaults, opponent counts, seed range. |
+| `GET` | `/api/models` | Available models, defaults, opponent counts, seed range, and release-feed metadata (`models_repo`, `models_source`, `models_error`). |
 | `POST` | `/api/games` | Create a game: `{"model_id": "heuristic", "opponents": 2, "seed": 42}` (`seed` optional; `opponents` 1–3). Returns `201` with the first snapshot, with bot turns already resolved until it is your turn or the game is over. |
 | `GET` | `/api/games/{id}` | Current snapshot (used to resume after reload). |
 | `POST` | `/api/games/{id}/moves` | Play a human move: `{"action": 17}`. Returns `{"snapshot": ..., "events": [...]}` after resolving the move and all following bot turns. |
@@ -195,7 +242,8 @@ bot turns are readable; the final `snapshot` is then applied.
 Common error codes: `invalid_request`, `invalid_json`, `invalid_opponents`,
 `invalid_seed`, `invalid_model`, `unknown_model`, `invalid_action`,
 `illegal_action`, `game_not_found`, `game_over`, `model_load_failed`,
-`model_missing`, `ppo_unavailable`, `bot_failed`, `move_failed`.
+`model_download_failed`, `model_missing`, `ppo_unavailable`, `bot_failed`,
+`move_failed`.
 
 ---
 
@@ -204,7 +252,7 @@ Common error codes: `invalid_request`, `invalid_json`, `invalid_opponents`,
 ```text
 web/
   server.py            stdlib threaded HTTP server, static files, JSON routing
-  game_service.py      model registry, PPO wrapper, sessions, payload building
+  game_service.py      GitHub release registry/downloader, PPO wrapper, sessions
   static/
     index.html         single-page app shell and modals
     tokens.css         DESIGN.md design tokens (room, felt, panels, accents, type)
@@ -244,7 +292,9 @@ pytest
 `web/tests/test_web.py` covers:
 
 - health/models endpoints and built-in metadata;
-- automatic discovery of PPO `.zip` files, nested paths and sidecar metadata;
+- GitHub release model discovery, newest-release ordering, download URLs,
+  sidecar metadata, brief catalog caching, and graceful failure when the
+  release feed is unreachable;
 - snapshot shape, hidden-information boundaries, and opponent seat roles;
 - playing moves, bot continuation, persisted log, and GET resume;
 - full games to win and loss over HTTP, including game-over rejection and
@@ -252,15 +302,16 @@ pytest
 - seeded determinism with Mixed models;
 - request validation, malformed JSON, unknown games, illegal actions, and
   confirming failed moves leave the session untouched;
-- PPO observation/mask wrapping and illegal-output rejection with fakes, model
-  caching, distinct PPO seat labels, and a clear `422` on a broken archive;
+- PPO observation/mask wrapping and illegal-output rejection with fakes, lazy
+  release download caching, model caching, distinct PPO seat labels, a clear
+  `422` on a broken archive, and a clear `502` on a failed download;
 - session eviction and TTL expiry;
 - static HTML/CSS/JS/SVG serving, HEAD requests, CSP headers, path-traversal
   rejection, and no external URLs in the frontend assets.
 
-A real trained model was also exercised manually through the browser:
-`train.py` produced a tiny `MaskablePPO` `.zip`, and the web UI listed it,
-loaded it lazily, and used it for bot turns without errors.
+The release client was also exercised against the real GitHub releases API:
+`kadi_ppo_v1` / `iter3_2p_league_ms2000_best.zip` appeared at the expected
+`releases/download` URL and was downloadable through the cache path.
 
 ---
 
@@ -284,9 +335,12 @@ loaded it lazily, and used it for bot turns without errors.
   labelled regions/dialogs, a focus trap in modals, Escape handling, ARIA live
   notices for moves/toasts, focus-visible rings, and a compact mobile table
   layout that keeps all opponents, piles, hand, and actions on screen.
-- **No network calls outside the page.** Bebas Neue and Rubik are self-hosted
-  woff2 files under `web/static/fonts/`, card suits and icons are inline SVG,
-  sounds are synthesised, and no external URLs are referenced.
+- **Models stay out of git.** The server queries GitHub Releases for `.zip`
+  assets and downloads them into a local cache on demand. The browser only
+  talks to the same-origin `/api/*` routes. Bebas Neue and Rubik are
+  self-hosted woff2 files under `web/static/fonts/`, card suits and icons are
+  inline SVG, sounds are synthesised, and no external URLs are referenced in
+  frontend assets.
 - **Visual language.** The theme follows `web/DESIGN.md` tokens: deep-violet
   room with a diamond lattice, green felt table with rail and wooden rim, blue
   panels, gold accents, glossy green/pink/amber action gradients, and the
@@ -316,12 +370,17 @@ loaded it lazily, and used it for bot turns without errors.
 
 ## Troubleshooting
 
-- **A PPO model is missing from the list:** reload the page; the models folder
-  is rescanned on every page load. Check the file ends in `.zip` and is inside
-  the configured `--models-dir`.
+- **A PPO model is missing from the list:** check the model is a `.zip` asset
+  on a published (not draft) GitHub release of the configured
+  `--github-repo` / `POKA_GITHUB_REPO`, then reload after the 60-second catalog
+  cache expires. If GitHub is unreachable or rate-limited, the lobby note and
+  `/api/models` `models_error` show why; set `GITHUB_TOKEN` to raise limits.
+- **"Couldn't download PPO model ...":** the release asset URL was unreachable
+  or the cache directory is not writable. Check connectivity to GitHub, the
+  release asset, and `--cache-dir` / `$POKA_MODEL_CACHE` permissions.
 - **"Couldn't load PPO model ...":** train or export it with the same
   `sb3-contrib` version installed in `.venv`; verify the game's `torch`
-  environment is healthy. The error message includes the filename and the
+  environment is healthy. The error message includes the asset name and the
   loader's brief reason.
 - **Port already in use:** run `python web/server.py --port 8080`.
 - **Game disappeared after a server restart:** sessions are in memory; the

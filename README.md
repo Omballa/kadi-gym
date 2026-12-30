@@ -2,7 +2,8 @@
 
 A Python + Gymnasium environment for **Poka**, the Kenyan card game described in
 [`RULES.md`](RULES.md). The project includes a dependency-free rules engine,
-text-playable bots, a MaskablePPO training entry point, an evaluator, and a
+text-playable bots, a MaskablePPO training entry point, an evaluator, a
+behaviour probe, metric analysis/reporting, a bash experiment workflow, and a
 10,000-game fuzz test.
 
 `RULES.md` is the source of truth. Ambiguities and the approved interpretations
@@ -12,8 +13,6 @@ decisions. `RULES.md` itself was not edited.
 ## Quick start
 
 ```bash
-cd /media/brandon/HardDisk8/Python/kadi
-
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -21,6 +20,9 @@ pip install -r requirements.txt
 pytest
 python play.py --players 2 --opponent heuristic --seed 42
 python web/server.py          # optional browser platform: http://127.0.0.1:8000
+
+# one model step: train -> fixed-seed eval -> probe -> analysis -> HTML report
+./workflow.sh --timesteps 64 --eval-episodes 2 --probe-episodes 1 stage1
 ```
 
 The system Python on this machine is externally managed, so the project uses a
@@ -86,6 +88,7 @@ decisions from [`QUESTIONS.md`](QUESTIONS.md):
 ```bash
 python play.py --players 2 --opponent heuristic --seed 42
 python play.py --players 4 --opponent mixed --seed 7
+python play.py --players 2 --opponent ppo --model models/<run>_best.zip --seed 42
 ```
 
 `play.py` shows the current hand, top card, active suit/rank, penalty total and
@@ -109,8 +112,14 @@ recorded. This keeps the recorded observation perspective aligned with the
 training environment. The JSONL record format is:
 
 ```json
-{"obs": [183 floats], "action_mask": [72 booleans], "action": 17, "player": 0}
+{"obs": [283 floats], "action_mask": [72 booleans], "action": 17, "player": 0}
 ```
+
+New records use observation schema `v2` (283 floats). The legacy `v1` schema
+(183 floats) is still supported: evaluation and the web server infer the schema
+from the loaded model's observation shape, and `train.py --warmup-data` checks
+against the configured environment size. `play.py --record` always uses the
+current default schema (`v2`).
 
 ## Play in the browser
 
@@ -120,15 +129,24 @@ build step:
 
 ```bash
 source .venv/bin/activate
+cp .env.example .env          # optional local config; never commit .env
 python web/server.py
 # open http://127.0.0.1:8000
 ```
 
+Secrets (such as `GITHUB_TOKEN`) belong in `.env` locally or in your hosting
+platform's secret/environment settings on deployment; real environment
+variables always override `.env`. See
+[`web/README.md`](web/README.md#secrets-and-deployment) for deployment and
+security notes, or run the container with
+`docker build -t kadi-gym . && docker run --env-file .env -p 8000:8000 kadi-gym`.
+
 In the lobby, choose an **opponent model** (Heuristic, Random, Mixed, or any
-trained MaskablePPO `.zip` found under `models/`) and the **number of
-opponents** (1–3). The browser table highlights legal cards, handles Ace suit
-choices and penalties, resolves bot turns with readable animations, keeps a
-move history, and resumes the current hand after a page refresh. See
+trained MaskablePPO `.zip` hosted as an asset on a GitHub release, newest
+release first) and the **number of opponents** (1–3). The browser table
+highlights legal cards, handles Ace suit choices and penalties, resolves bot
+turns with readable animations, keeps a move history, and resumes the current
+hand after a page refresh. See
 [`web/README.md`](web/README.md) for controls, API details, trained-model
 discovery, tests and next steps.
 
@@ -144,15 +162,24 @@ Useful options:
 | Option | Meaning |
 | --- | --- |
 | `--players {2,3,4}` | number of players (agent is player 0) |
-| `--opponent {random,heuristic,mixed}` | opponent policy |
+| `--opponent {random,heuristic,mixed,pool}` | opponent policy; `pool` samples per seat from random, heuristic and `--league-models` (or mixed if none) |
+| `--league-models <zip...>` | saved models to include in the `--opponent pool` |
 | `--timesteps` | total PPO timesteps |
-| `--max-steps` | episode move limit |
-| `--n-steps`, `--batch-size`, `--n-epochs` | PPO rollout/update sizes |
-| `--learning-rate`, `--gamma`, `--ent-coef` | PPO hyperparameters |
-| `--hidden` | hidden layer width for the MLP policy |
+| `--max-steps` | episode move limit (applies to training and held-out eval) |
+| `--n-steps`, `--batch-size`, `--n-epochs` | PPO rollout/update sizes (`--n-steps` is per env) |
+| `--learning-rate`, `--lr-schedule {constant,linear}`, `--lr-end` | learning rate and optional linear decay |
+| `--gamma`, `--gae-lambda`, `--ent-coef`, `--vf-coef` | PPO hyperparameters; raise `--gae-lambda`/`--gamma` for long sparse games |
+| `--hidden` | hidden layer width for both actor and critic |
+| `--pi-hidden`, `--vf-hidden` | optional separate actor/critic hidden widths |
+| `--n-envs`, `--vec-env {dummy,subproc}` | vectorised environments with deterministic per-env seeds |
+| `--init-from <zip>` | continue/fine-tune from an existing MaskablePPO model; observation schema is inherited unless `--obs-version` is set |
+| `--obs-version {1,2}` | observation schema override (default: latest `v2`, or the parent model's schema) |
 | `--log-dir` | CSV/stdout log directory |
 | `--output` | final model path (default `models/poka_ppo`) |
+| `--best-output` | best-checkpoint base path (default `<output>_best`) |
 | `--save-freq` | checkpoint interval in timesteps; 0 disables |
+| `--snapshot-freq` | with `--opponent pool`, freeze a periodic snapshot and add it to the pool |
+| `--eval-freq`, `--eval-episodes`, `--eval-seed`, `--eval-opponents` | fixed-seed in-training evaluation and best-checkpoint selection (`--eval-freq 0` disables periodic eval) |
 | `--warmup-data` | optional human-decision JSONL for behaviour cloning |
 | `--bc-epochs`, `--bc-batch-size`, `--bc-learning-rate` | warm-up settings |
 
@@ -178,26 +205,126 @@ the PPO gradient-descent metrics:
 - `train/n_updates`
 - `rollout/ep_rew_mean`, `rollout/ep_len_mean`
 
-A custom callback adds:
+A custom metrics callback adds:
 
 - `poka/win_rate`, `poka/loss_rate`, `poka/draw_rate`
 - `poka/truncation_rate`
 - `poka/avg_episode_length`
 - `poka/total_episodes`
 
-The final model is `models/poka_ppo.zip` and the run configuration is
-`models/poka_ppo.json`. Periodic checkpoints are
-`models/poka_ppo_<timesteps>.zip`.
+A fixed-seed evaluation callback adds held-out deterministic metrics to the
+same CSV:
+
+- `eval/win_rate`, `eval/loss_rate`, `eval/draw_rate`,
+  `eval/truncation_rate`, `eval/mean_reward`, `eval/mean_moves`
+- `eval_<opponent>/win_rate`, `eval_<opponent>/mean_reward`
+
+It saves the best checkpoint by mean held-out win rate to
+`models/<run>_best.zip` (with its own `.json` sidecar and `.eval.json`), while
+the final model remains `models/<run>.zip`. The final paired evaluation is written
+to `logs/<run>/final_eval.json`. The sidecar records
+`obs_version`, `observation_size`, `gae_lambda`, `vf_coef`, `net_arch`,
+parent/init-from metadata, eval settings and any league snapshots.
 
 ## Evaluate
 
 ```bash
-python evaluate.py --model models/poka_ppo.zip --episodes 200 \
-  --players 4 --opponent heuristic --seed 10000
+# single matchup
+python evaluate.py --model models/<run>_best.zip --episodes 500 \
+  --players 2 --opponent heuristic --seed 10000 \
+  --output reports/<run>_2p_heuristic.json
+
+# fixed-seed matrix across player counts and opponents
+python evaluate.py --model models/<run>_best.zip --episodes 500 \
+  --players 2 4 --opponent random heuristic mixed --seed 10000 \
+  --output reports/<run>_eval.json \
+  --combined-output reports/<run>_eval_matrix.json
 ```
 
-The evaluator reports wins, losses, draws, truncations, mean reward and episode
-length, and can write a JSON summary with `--output`.
+The evaluator reports wins, losses, draws, truncations, mean reward,
+win-rate 95% Wilson CI (`win_rate_ci95`), mean/min/max moves and failure seeds.
+It is deterministic by default and records the resolved model path, SHA-256
+hash, sidecar metadata and observation schema version in each JSON summary.
+When multiple player/opponent combinations are requested, `--output` is used
+as a prefix and one JSON file is written per matchup (e.g.
+`reports/<run>_eval_2p_random.json`).
+
+## Probe, analyse and report
+
+`probe.py` records *what* the policy actually does: voluntary vs forced picks,
+penalty responses, Ace nullify/suit-change usage, chain/end-turn choices,
+phase coverage, legal-action branching and failure seeds.
+
+`analyze.py` combines the training CSV, evaluation JSONs, sidecar config and
+probe JSON(s) into a Markdown + JSON report with:
+
+- evaluation tables and Wilson confidence intervals;
+- latest/recent training metrics with health status;
+- automatic findings mapping symptoms to likely causes and corrections;
+- behaviour-probe summaries and failure seeds;
+- artifact identity/staleness warnings;
+- a full metric guide explaining each metric, what to change to improve it,
+  and what that change affects.
+
+```bash
+python probe.py --model models/<run>_best.zip --episodes 100 \
+  --players 2 --opponent heuristic --seed 10000 \
+  --output reports/<run>/probe_best.json
+
+python analyze.py \
+  --logs logs/<run>/progress.csv \
+  --evals reports/<run>/eval_best_*.json \
+  --config models/<run>_best.json \
+  --probe reports/<run>/probe_best.json \
+  --output reports/<run>/analysis_best.md \
+  --json-output reports/<run>/analysis_best.json
+```
+
+The same explanations are embedded in the HTML dashboard's **Metric guide**
+section and can be reused by tools via [`metric_guide.py`](metric_guide.py).
+
+## Workflow: train → analyse → report per model step
+
+`workflow.sh` runs the full experiment loop for one or more stages. Each step
+gets a unique log directory, model base name, sidecar, evaluation files and
+report directory, and the script appends a summary row to
+`reports/workflow_summary.md`.
+
+```bash
+./workflow.sh stage0       # baseline evaluation of existing 2p models
+./workflow.sh stage1       # 2p vs mixed with credit-assignment fix
+./workflow.sh stage2       # 2p league/pool with frozen snapshots
+./workflow.sh stage3_3p    # 3-player mixed
+./workflow.sh stage3_4p    # 4-player mixed
+./workflow.sh all          # all stages
+
+# smoke / override example
+N_STEPS=32 BATCH_SIZE=16 N_EPOCHS=1 N_ENVS=2 HIDDEN=32 \
+  ./workflow.sh --timesteps 64 --eval-episodes 2 --probe-episodes 1 \
+  --callback-episodes 1 --eval-freq 32 --max-steps 30 stage1
+```
+
+For each training step the workflow:
+
+1. runs `train.py` with the stage's config, evaluation callback and best-model
+   selection;
+2. evaluates final and best checkpoints (only one if weights are identical) on
+   fixed held-out seeds across the requested opponent matrix;
+3. runs `probe.py` on the primary matchup;
+4. runs `analyze.py` per evaluated model to produce
+   `reports/<run>/analysis_<tag>.{md,json}`;
+5. builds `reports/<run>/training_report.html` + SVG charts with
+   `visualize.py`, embedding the findings and metric guide.
+
+Stage defaults follow `NEXT_STEPS.md` (stage1 500k steps, stage2 1M,
+stage3_3p 1M, stage3_4p 2M; 500 eval episodes, seed 10000, max steps 1000).
+Override with `--timesteps`, `--eval-episodes`, `--eval-seed`, `--max-steps`,
+`--eval-players`, `--eval-opponents`, `--probe-episodes`, `--callback-episodes`,
+`--eval-freq`, `--eval-checkpoints`, or the hyperparameter environment
+variables documented at the top of the script. See
+[`EXPERIMENT.md`](EXPERIMENT.md) for the circular experiment loop, everything
+that can be altered, algorithm options, report interpretation and the
+best-model promotion decision gate.
 
 ## Visualize training and evaluation
 
@@ -209,14 +336,17 @@ dashboard (inline CSS/SVG) plus standalone SVG charts from SB3 CSV logs and
 python visualize.py \
   --logs logs/2p_random/progress.csv logs/4p_mixed/progress.csv \
   --eval reports/eval_2p_random.json reports/eval_2p_heuristic.json \
+  --analysis-json reports/<run>/analysis_best.json \
   --output reports/training_report.html \
   --charts-dir reports/charts
 ```
 
 The report includes evaluation outcome/mean-reward/move charts with 95% Wilson
-confidence intervals and training curves for outcome rates, reward, episode
-length, PPO losses, entropy, approx KL, clip fraction, explained variance and
-learning rate. Open `reports/training_report.html` in a browser to view it.
+confidence intervals, evaluation identity/hash and stale/duplicate-weight
+warnings, training curves for outcome rates, reward, episode length, PPO
+losses, entropy, approx KL, clip fraction, explained variance, learning rate
+and in-training `eval/*` metrics, plus the embedded analysis findings and full
+metric guide. Open `reports/training_report.html` in a browser to view it.
 See [`NEXT_STEPS.md`](NEXT_STEPS.md) for the full train → evaluate → visualize
 → load-in-web-server playbook and suggested training progression.
 
@@ -253,31 +383,48 @@ The mapping lives in `kadi/encoding.py` (`move_to_index`, `index_to_move`).
 
 ### Observation space
 
-`gym.spaces.Box(0.0, 1.0, shape=(183,), dtype=np.float32)`:
+Current default schema `v2`: `gym.spaces.Box(0.0, 1.0, shape=(283,), dtype=np.float32)`.
+The original `v1` schema (183 features) remains available for older models via
+`PokaEnv(obs_version=1)` and is auto-detected by `evaluate.py`, `probe.py` and
+the web server from the model's saved observation shape.
 
-| Part | Size |
-| --- | --- |
-| agent hand multi-hot | 54 |
-| hand counts for up to 4 seats | 4 |
-| current player one-hot | 4 |
-| direction | 1 |
-| physical top card one-hot | 54 |
-| active suit one-hot + none | 5 |
-| active rank one-hot + none | 15 |
-| active colour one-hot + none | 3 |
-| penalty total (scaled) | 1 |
-| penalty active flag | 1 |
-| phase one-hot | 9 |
-| question suit one-hot + none | 5 |
-| answer rank one-hot + none | 15 |
-| turn cards played | 1 |
-| turn penalty-added flag | 1 |
-| turn jumps | 1 |
-| turn reversals | 1 |
-| draw-pile count | 1 |
-| discard-pile count | 1 |
-| player-count one-hot | 3 |
-| win flags (agent win, opponent win, draw) | 3 |
+| Part | v1 | v2 |
+| --- | ---: | ---: |
+| agent hand multi-hot | 54 | 54 |
+| hand counts for up to 4 seats | 4 | 4 |
+| current player one-hot | 4 | 4 |
+| direction | 1 | 1 |
+| physical top card one-hot | 54 | 54 |
+| active suit one-hot + none | 5 | 5 |
+| active rank one-hot + none | 15 | 15 |
+| active colour one-hot + none | 3 | 3 |
+| penalty total (scaled) | 1 | 1 |
+| penalty active flag | 1 | 1 |
+| phase one-hot | 9 | 9 |
+| question suit one-hot + none | 5 | 5 |
+| answer rank one-hot + none | 15 | 15 |
+| turn cards played | 1 | 1 |
+| turn penalty-added flag | 1 | 1 |
+| turn jumps | 1 | 1 |
+| turn reversals | 1 | 1 |
+| draw-pile count | 1 | 1 |
+| discard-pile count | 1 | 1 |
+| player-count one-hot | 3 | 3 |
+| public discard contents multi-hot | — | 54 |
+| unseen counts by rank (full deck − own hand − discard) | — | 14 |
+| unseen counts by suit | — | 4 |
+| hand counts by suit | — | 4 |
+| hand counts by rank | — | 14 |
+| active-target match counts (suit/rank/colour) | — | 3 |
+| hand composition (penalty/Ace/normal/Q8/JK) | — | 5 |
+| legal-action count & pick-legal flag | — | 2 |
+| win flags (agent win, opponent win, draw) | 3 | 3 |
+| **Total** | **183** | **283** |
+
+The v2 additions use only the agent's own hand and public information (top card,
+discard pile, pile sizes, hand sizes). Unseen counts are derived from the fixed
+deck minus own hand and public discard, so they never reveal the split between
+opponent hands and the draw pile or the draw-pile order; tests enforce this.
 
 ## Project layout
 
@@ -285,14 +432,20 @@ The mapping lives in `kadi/encoding.py` (`move_to_index`, `index_to_move`).
 kadi/cards.py       Card, Deck, ranks, suits, colours, fixed card indices
 kadi/state.py       GameState, Phase, QuestionState
 kadi/rules.py       new_game(), legal_moves(), apply_move(), reseeding
-kadi/encoding.py    observation/action encoding and action masks
-kadi/env.py         Gymnasium wrapper
-kadi/opponents.py   random and heuristic bots
-tests/              pytest suite and 10,000-game fuzz test
-play.py             terminal game
-train.py            MaskablePPO training + optional behaviour cloning
-evaluate.py         model evaluation
+kadi/encoding.py    observation/action encoding (v1 & v2) and action masks
+kadi/env.py         Gymnasium wrapper, opponent pool/model-opponent support
+kadi/opponents.py   random, heuristic and PPO model opponents
+kadi/evaluation.py  fixed-seed eval, Wilson CI, model hashing/sidecars
+tests/              pytest suite, pipeline smoke test and 10,000-game fuzz test
+play.py             terminal game (random/heuristic/mixed/ppo opponents)
+train.py            MaskablePPO training, eval callback, vector envs, pool/league
+evaluate.py         fixed-seed single/matrix model evaluation
+probe.py            behaviour probe (picks, penalties, aces, chains, phases)
+analyze.py          metric analysis, findings, recommendations and reports
+metric_guide.py     shared metric explanations (what to change / what it affects)
 visualize.py        dependency-free HTML/SVG training and evaluation charts
+workflow.sh         train -> evaluate -> probe -> analyse -> report per stage
+EXPERIMENT.md       circular experiment loop, model/algorithm options, decisions
 NEXT_STEPS.md       train, evaluate, visualize and serve-model playbook
 web/                interactive browser platform (stdlib server + vanilla JS UI)
   README.md         web platform overview, API, models, tests and next steps
@@ -365,13 +518,21 @@ visualization and web-serving guide, plus a staged training roadmap.
   engine together.
 - Warm-up data currently records only the agent seat (default seat 0). Recording
   and training on all seats in human-vs-human games would need a perspective
-  rotation step.
+  rotation step. New records use obs schema v2; older v1 JSONL can still be used
+  with `--obs-version 1`.
 - Behaviour cloning assumes the default MLP policy and updates the policy
   network only; PPO then fine-tunes value and policy.
 - TensorBoard logging is not enabled by default; the CSV logger already records
-  PPO losses and custom win-rate metrics. SB3 can log TensorBoard if the
-  optional `tensorboard` package is installed.
-- The observation is a compact single-frame encoding. Adding public play history
-  or a recurrent policy is a natural next step.
-- The heuristic bot is intentionally simple. Self-play, league training and
-  stronger search-based opponents are future work.
+  PPO losses, custom win-rate metrics and held-out `eval/*` metrics. SB3 can log
+  TensorBoard if the optional `tensorboard` package is installed.
+- Observation `v2` adds public discard/unseen/derived features but is still a
+  single-frame encoding. Play-history features or a recurrent policy remain
+  natural next steps.
+- `--opponent pool` samples frozen model snapshots and `--snapshot-freq` adds
+  periodic frozen snapshots; PFSP/prioritised league sampling is future work.
+- The heuristic bot is intentionally simple. Stronger search-based opponents and
+  reward/truncation changes remain approval-gated future work.
+- Old `models/*.zip` archives trained with the 183-feature `v1` encoder are
+  still loadable/evaluable/playable because the schema version is inferred from
+  the model's observation shape. New training defaults to `v2` (283 features);
+  retrain for any new schema.

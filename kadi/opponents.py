@@ -8,8 +8,18 @@ not cheat by looking at other players' cards or the draw pile order.
 from __future__ import annotations
 
 import random
+from typing import Any
+
+import numpy as np
 
 from .cards import RANKS, Card, Rank, Suit
+from .encoding import (
+    OBSERVATION_VERSION,
+    action_mask,
+    encode_observation,
+    index_to_move,
+    observation_version_for_size,
+)
 from .rules import (
     PENALTY_VALUES,
     EndTurn,
@@ -43,6 +53,72 @@ class RandomOpponent(Opponent):
         if not moves:
             raise RuntimeError("No legal moves for a live game")
         return rng.choice(moves)
+
+
+def infer_model_obs_version(model: Any, default: int = OBSERVATION_VERSION) -> int:
+    """Infer the observation schema version from a loaded SB3 model."""
+
+    space = getattr(model, "observation_space", None)
+    shape = getattr(space, "shape", None)
+    if shape is not None and len(shape) == 1:
+        try:
+            return observation_version_for_size(int(shape[0]))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+class PpoOpponent(Opponent):
+    """A MaskablePPO policy wrapped as a Poka opponent.
+
+    The model receives exactly the observation and action mask it was trained
+    with (its own hand plus public information only).  Deterministic inference
+    is the default so league/self-play opponents are reproducible from a seed.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        name: str = "ppo",
+        *,
+        obs_version: int | None = None,
+        deterministic: bool = True,
+    ) -> None:
+        self.model = model
+        self.name = name
+        self.deterministic = bool(deterministic)
+        self.obs_version = (
+            int(obs_version)
+            if obs_version is not None
+            else infer_model_obs_version(model)
+        )
+
+    def choose_move(self, state: GameState, rng: random.Random) -> Move:
+        del rng  # Deterministic inference (or the model's own sampling RNG).
+        moves = legal_moves(state)
+        if not moves:
+            raise RuntimeError("No legal moves for a live game")
+        obs = encode_observation(
+            state, state.current_player, version=self.obs_version
+        )
+        mask = action_mask(state)
+        action, _ = self.model.predict(
+            obs,
+            action_masks=mask,
+            deterministic=self.deterministic,
+        )
+        arr = np.asarray(action).reshape(-1)
+        if arr.size != 1:
+            raise RuntimeError(f"Model returned {arr.size} actions, expected 1")
+        index = int(arr[0])
+        if not 0 <= index < len(mask) or not bool(mask[index]):
+            raise RuntimeError(f"Model chose illegal action {index}")
+        move = index_to_move(index)
+        if move not in moves:
+            raise RuntimeError(
+                f"Model action {index} does not match a legal move"
+            )
+        return move
 
 
 class HeuristicOpponent(Opponent):

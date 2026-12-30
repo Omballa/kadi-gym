@@ -144,7 +144,8 @@
     defaultModel: 'heuristic',
     opponentOptions: [1, 2, 3],
     hasPpo: false,
-    modelsDir: 'models',
+    modelsRepo: 'Omballa/kadi-gym',
+    modelsError: null,
     seedRange: { min: 0, max: 2147483647 },
     setup: { modelId: 'heuristic', opponents: 1 },
 
@@ -630,7 +631,7 @@
       if (selected && selected.kind === 'ppo') {
         els.modelNote.hidden = false;
         els.modelNote.textContent =
-          'Trained PPO models load on first use — the first deal can take a few seconds.';
+          'Trained PPO models download from GitHub releases and load on first use — the first deal can take a few seconds.';
       } else {
         els.modelNote.hidden = true;
         els.modelNote.innerHTML = '';
@@ -638,10 +639,19 @@
       return;
     }
     els.modelNote.hidden = false;
+    if (state.modelsError) {
+      els.modelNote.textContent =
+        'Could not load trained models from GitHub releases (' +
+        state.modelsRepo +
+        '): ' +
+        state.modelsError +
+        '. Built-in bots still work.';
+      return;
+    }
     els.modelNote.innerHTML =
-      'Trained MaskablePPO models show up here automatically — drop a <code>.zip</code> into <code>' +
-      escapeHtml(state.modelsDir) +
-      '/</code>.';
+      'Trained MaskablePPO models are hosted as <code>.zip</code> assets in GitHub releases of <code>' +
+      escapeHtml(state.modelsRepo) +
+      '</code> — the most recent releases appear first.';
   }
 
   function applySetupToForm() {
@@ -1968,7 +1978,8 @@
         ? payload.opponent_options
         : [1, 2, 3];
       state.hasPpo = Boolean(payload.has_ppo);
-      state.modelsDir = payload.models_dir || 'models';
+      state.modelsRepo = payload.models_repo || 'Omballa/kadi-gym';
+      state.modelsError = payload.models_error || null;
       if (payload.seed_range) {
         const min = Number(payload.seed_range.min);
         const max = Number(payload.seed_range.max);

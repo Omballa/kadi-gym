@@ -3,7 +3,9 @@
 Responsibilities
 ----------------
 * Discover opponent models: the built-in Random, Heuristic and Mixed bots plus
-  any trained MaskablePPO ``.zip`` files found under ``models/``.
+  trained MaskablePPO ``.zip`` assets published as GitHub releases.
+* Download release assets lazily into a local cache and load them with
+  MaskablePPO only when a trained model is actually selected.
 * Keep per-game sessions on the server so the browser never receives opponents'
   hands or the draw-pile order.
 * Translate engine moves to JSON for the browser and validate every human move
@@ -18,29 +20,37 @@ is actually selected.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import random
 import re
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-
-import numpy as np
 
 from kadi.cards import Color, Suit
 from kadi.encoding import (
     action_mask,
-    encode_observation,
     index_to_move,
     move_to_index,
 )
-from kadi.opponents import HeuristicOpponent, Opponent, RandomOpponent
+from kadi.opponents import (
+    HeuristicOpponent,
+    Opponent,
+    PpoOpponent,
+    RandomOpponent,
+)
 from kadi.rules import (
     EndTurn,
     Move,
@@ -62,6 +72,17 @@ DEFAULT_MODEL = "heuristic"
 MIN_OPPONENTS = 1
 MAX_OPPONENTS = 3
 MAX_SEED = 2_147_483_647
+DEFAULT_GITHUB_REPO = "Omballa/kadi-gym"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_WEB_BASE = "https://github.com"
+DEFAULT_CATALOG_TTL = 60.0
+USER_AGENT = "poka-web/1.0"
+_GITHUB_AUTH_HOSTS = frozenset({"github.com", "www.github.com", "api.github.com"})
+_GITHUB_REDIRECT_HOSTS = frozenset(
+    {"github.com", "www.github.com", "api.github.com", "codeload.github.com"}
+)
+_GITHUB_REDIRECT_SUFFIXES = (".githubusercontent.com",)
+_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 
 _SUIT_CODES: dict[Suit, str] = {
     Suit.HEARTS: "H",
@@ -144,42 +165,6 @@ def _seat_name(seat: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-class PpoOpponent(Opponent):
-    """A MaskablePPO policy wrapped as a Poka opponent.
-
-    Observations and action masks come from :mod:`kadi.encoding`, so the model
-    sees exactly the same perspective it was trained with (its own hand plus
-    public information).
-    """
-
-    def __init__(self, model: Any, name: str = "ppo") -> None:
-        self.model = model
-        self.name = name
-
-    def choose_move(self, state: GameState, rng: random.Random) -> Move:
-        del rng  # A trained policy is deterministic when served to the browser.
-        moves = legal_moves(state)
-        if not moves:
-            raise RuntimeError("No legal moves for a live game")
-        obs = encode_observation(state, state.current_player)
-        mask = action_mask(state)
-        action, _ = self.model.predict(
-            obs, action_masks=mask, deterministic=True
-        )
-        arr = np.asarray(action).reshape(-1)
-        if arr.size != 1:
-            raise RuntimeError(f"Model returned {arr.size} actions, expected 1")
-        index = int(arr[0])
-        if not 0 <= index < len(mask) or not bool(mask[index]):
-            raise RuntimeError(f"Model chose illegal action {index}")
-        move = index_to_move(index)
-        if move not in moves:
-            raise RuntimeError(
-                f"Model action {index} does not match a legal move"
-            )
-        return move
-
-
 # ---------------------------------------------------------------------------
 # Model registry
 # ---------------------------------------------------------------------------
@@ -226,12 +211,367 @@ _BUILTIN_MODELS: tuple[dict[str, Any], ...] = (
 )
 
 
+class ReleaseSourceError(RuntimeError):
+    """Raised when GitHub releases metadata or an asset download fails."""
+
+
+def _default_cache_dir() -> Path:
+    env_dir = os.environ.get("POKA_MODEL_CACHE")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return (base / "kadi-gym" / "models").resolve()
+
+
+def _safe_cache_name(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip(".")
+    return cleaned or fallback
+
+
+def _release_timestamp(release: dict[str, Any]) -> float:
+    for key in ("published_at", "created_at"):
+        raw = release.get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return 0.0
+
+
+def _release_sort_key(release: dict[str, Any]) -> tuple[float, int]:
+    ident = release.get("id")
+    return (
+        _release_timestamp(release),
+        ident if isinstance(ident, int) and not isinstance(ident, bool) else 0,
+    )
+
+
+def _asset_fingerprint(asset: dict[str, Any]) -> str:
+    digest = asset.get("digest")
+    if isinstance(digest, str) and digest.strip():
+        return digest.strip()
+    return "{}:{}:{}".format(
+        asset.get("id", ""), asset.get("updated_at", ""), asset.get("size", "")
+    )
+
+
+def _https_host(url: str) -> str | None:
+    """Return the lower-case host for an https URL, or None if unsafe."""
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return parsed.hostname.lower()
+
+
+def _is_github_api_url(url: str, api_base: str) -> bool:
+    host = _https_host(url)
+    if host is None:
+        return False
+    api_host = _https_host(api_base)
+    return host == api_host and url.startswith(api_base.rstrip("/") + "/")
+
+
+def _is_github_download_url(url: str) -> bool:
+    host = _https_host(url)
+    return host in _GITHUB_AUTH_HOSTS
+
+
+def _is_allowed_redirect_url(url: str) -> bool:
+    host = _https_host(url)
+    if host is None:
+        return False
+    return host in _GITHUB_REDIRECT_HOSTS or host.endswith(
+        _GITHUB_REDIRECT_SUFFIXES
+    )
+
+
+class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow only HTTPS GitHub redirects and strip auth across hosts."""
+
+    max_redirections = 5
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_allowed_redirect_url(target):
+            raise ReleaseSourceError(
+                "Refusing to follow a release redirect to an untrusted host."
+            )
+        new_request = super().redirect_request(
+            req, fp, code, msg, headers, target
+        )
+        if new_request is None:
+            return None
+        old_host = (_https_host(req.full_url) or "").lower()
+        new_host = _https_host(target) or ""
+        if old_host != new_host:
+            new_request.remove_header("Authorization")
+        return new_request
+
+
+def _asset_download_url(
+    asset: dict[str, Any], repo: str, tag: str, name: str
+) -> str:
+    url = asset.get("browser_download_url")
+    if isinstance(url, str) and _is_github_download_url(url.strip()):
+        return url.strip()
+    return (
+        f"{GITHUB_WEB_BASE}/{repo}/releases/download/"
+        f"{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(name, safe='')}"
+    )
+
+
+def _asset_sha256(asset: dict[str, Any]) -> str | None:
+    digest = asset.get("digest")
+    if not isinstance(digest, str):
+        return None
+    match = _SHA256_DIGEST_RE.fullmatch(digest.strip())
+    return match.group(1).lower() if match is not None else None
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _next_link(header: str | None) -> str | None:
+    if not header:
+        return None
+    for part in header.split(","):
+        match = re.search(r'<([^>]+)>\s*;\s*rel="next"', part)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+class GitHubReleasesClient:
+    """Read release metadata and download assets from a GitHub repository."""
+
+    def __init__(
+        self,
+        repo: str = DEFAULT_GITHUB_REPO,
+        *,
+        token: str | None = None,
+        timeout: float = 10.0,
+        download_timeout: float = 120.0,
+        api_base: str = GITHUB_API_BASE,
+    ) -> None:
+        cleaned = repo.strip().strip("/")
+        if cleaned.count("/") != 1 or not all(cleaned.split("/")):
+            raise ValueError("GitHub repo must look like 'owner/name'")
+        self.repo = cleaned
+        raw_token = (
+            token
+            if token is not None
+            else os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        )
+        self.token = raw_token.strip() if isinstance(raw_token, str) else ""
+        self.timeout = timeout
+        self.download_timeout = download_timeout
+        self.api_base = api_base.rstrip("/")
+        self._etag: str | None = None
+        self._releases: list[dict[str, Any]] | None = None
+
+    def _headers(self, accept: str, url: str | None = None) -> dict[str, str]:
+        headers = {
+            "Accept": accept,
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if self.token and (
+            url is None
+            or _is_github_api_url(url, self.api_base)
+            or _is_github_download_url(url)
+        ):
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
+    @staticmethod
+    def _http_error_message(exc: urllib.error.HTTPError, prefix: str) -> str:
+        detail = ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                detail = " ".join(payload["message"].split())[:160]
+        except Exception:
+            detail = ""
+        suffix = f": {detail}" if detail else ""
+        return f"{prefix} ({exc.code}){suffix}"
+
+    def fetch_releases(self) -> list[dict[str, Any]]:
+        """Return all releases, following pagination and using HTTP ETags."""
+
+        url: str | None = (
+            f"{self.api_base}/repos/{self.repo}/releases?per_page=100"
+        )
+        releases: list[dict[str, Any]] = []
+        first = True
+        etag = self._etag
+        while url:
+            if not _is_github_api_url(url, self.api_base):
+                raise ReleaseSourceError(
+                    "GitHub releases pagination pointed to an untrusted URL."
+                )
+            headers = self._headers("application/vnd.github+json", url)
+            if first and self._etag:
+                headers["If-None-Match"] = self._etag
+            request = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=self.timeout
+                ) as response:
+                    body = response.read()
+                    next_url = _next_link(response.headers.get("Link"))
+                    if first:
+                        etag = response.headers.get("ETag") or self._etag
+            except urllib.error.HTTPError as exc:
+                if first and exc.code == 304 and self._releases is not None:
+                    return self._releases
+                raise ReleaseSourceError(
+                    self._http_error_message(
+                        exc, "GitHub releases request failed"
+                    )
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                raise ReleaseSourceError(
+                    f"Could not reach GitHub releases: {reason}"
+                ) from exc
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ReleaseSourceError(
+                    "GitHub releases response was not valid JSON."
+                ) from exc
+            if not isinstance(data, list):
+                raise ReleaseSourceError(
+                    "GitHub releases response was not a list."
+                )
+            releases.extend(item for item in data if isinstance(item, dict))
+            first = False
+            url = next_url
+        self._etag = etag
+        self._releases = releases
+        return releases
+
+    def fetch_json(self, url: str) -> Any:
+        if not _is_github_download_url(url):
+            raise ReleaseSourceError(
+                "Refusing to fetch release metadata from an untrusted URL."
+            )
+        opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+        request = urllib.request.Request(
+            url, headers=self._headers("application/vnd.github+json", url)
+        )
+        try:
+            with opener.open(request, timeout=self.timeout) as response:
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            raise ReleaseSourceError(
+                self._http_error_message(exc, "Could not fetch release metadata")
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ReleaseSourceError(
+                f"Could not fetch release metadata: {reason}"
+            ) from exc
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ReleaseSourceError(
+                "Release metadata was not valid JSON."
+            ) from exc
+
+    def download_asset(self, url: str, destination: Path) -> None:
+        if not _is_github_download_url(url):
+            raise ReleaseSourceError(
+                "Refusing to download a model from an untrusted URL."
+            )
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = destination.with_name(
+            f"{destination.name}.{uuid.uuid4().hex[:8]}.part"
+        )
+        opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/octet-stream",
+                "User-Agent": USER_AGENT,
+                "Authorization": f"Bearer {self.token}",
+            }
+            if self.token
+            else {
+                "Accept": "application/octet-stream",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        try:
+            with opener.open(
+                request, timeout=self.download_timeout
+            ) as response, temp_path.open("wb") as handle:
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+            os.replace(temp_path, destination)
+        except urllib.error.HTTPError as exc:
+            raise ReleaseSourceError(
+                self._http_error_message(exc, "Model download failed")
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ReleaseSourceError(f"Model download failed: {reason}") from exc
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@dataclass(frozen=True)
+class RemoteModel:
+    """A PPO model asset hosted in a GitHub release."""
+
+    release_tag: str
+    asset_name: str
+    download_url: str
+    cache_path: Path
+    fingerprint: str
+    size: int | None = None
+    sha256: str | None = None
+
+
 @dataclass(frozen=True)
 class ModelSpec:
-    """A public model description plus its internal file path (for PPO)."""
+    """A public model description plus its remote/local model location."""
 
     public: dict[str, Any]
     path: Path | None = None
+    remote: RemoteModel | None = None
 
 
 def _pretty_model_name(stem: str) -> str:
@@ -253,66 +593,199 @@ def _pretty_model_name(stem: str) -> str:
 
 
 class ModelRegistry:
-    """Built-in bots plus PPO ``*.zip`` files discovered under a directory."""
+    """Built-in bots plus PPO assets discovered from GitHub releases."""
 
     def __init__(
         self,
-        models_dir: Path | str | None = None,
+        releases_client: Any | None = None,
+        *,
+        github_repo: str | None = None,
+        cache_dir: Path | str | None = None,
+        catalog_ttl: float = DEFAULT_CATALOG_TTL,
         root: Path | str | None = None,
     ) -> None:
         self.root = Path(root).resolve() if root is not None else ROOT
-        if models_dir is None:
-            self.models_dir = self.root / "models"
+        self.releases_client = releases_client or GitHubReleasesClient(
+            github_repo or DEFAULT_GITHUB_REPO
+        )
+        if cache_dir is None:
+            self.cache_dir = _default_cache_dir()
         else:
-            candidate = Path(models_dir)
-            self.models_dir = (
+            candidate = Path(cache_dir).expanduser()
+            self.cache_dir = (
                 candidate if candidate.is_absolute() else self.root / candidate
             ).resolve()
+        self.catalog_ttl = catalog_ttl
+        self._catalog_lock = threading.RLock()
+        self._specs: list[ModelSpec] | None = None
+        self._catalog_time = 0.0
+        self._catalog_error: str | None = None
+        self._metadata_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
-    def models_dir_label(self) -> str:
-        try:
-            return self.models_dir.relative_to(self.root).as_posix()
-        except ValueError:
-            return str(self.models_dir)
-
-    def _ppo_specs(self) -> list[ModelSpec]:
-        specs: list[ModelSpec] = []
-        if not self.models_dir.is_dir():
-            return specs
-        paths = sorted(
-            (path for path in self.models_dir.rglob("*.zip") if path.is_file()),
-            key=lambda path: path.relative_to(self.models_dir).as_posix().lower(),
+    def repo(self) -> str:
+        return str(
+            getattr(self.releases_client, "repo", None) or DEFAULT_GITHUB_REPO
         )
-        for path in paths:
-            rel = path.relative_to(self.models_dir)
-            if any(part.startswith(".") for part in rel.parts):
-                continue
-            rel_no_ext = rel.with_suffix("").as_posix()
-            file_label = (
-                Path(self.models_dir_label) / rel
-            ).as_posix()
-            specs.append(
-                ModelSpec(
-                    public=self._describe_ppo(path, rel_no_ext, file_label),
-                    path=path,
+
+    @property
+    def catalog_error(self) -> str | None:
+        return self._catalog_error
+
+    def _refresh_specs(self) -> list[ModelSpec]:
+        now = time.monotonic()
+        with self._catalog_lock:
+            if (
+                self._specs is not None
+                and now - self._catalog_time < self.catalog_ttl
+            ):
+                return self._specs
+            try:
+                releases = self.releases_client.fetch_releases()
+                specs = self._parse_releases(releases)
+            except Exception as exc:
+                detail = " ".join(str(exc).split())[:240] or type(exc).__name__
+                self._catalog_error = detail
+                if self._specs is None:
+                    self._specs = []
+                self._catalog_time = now
+                LOGGER.warning(
+                    "Could not fetch GitHub releases for %s: %s",
+                    self.repo,
+                    detail,
                 )
+                return self._specs
+            self._specs = specs
+            self._catalog_time = now
+            self._catalog_error = None
+            return specs
+
+    def _parse_releases(self, releases: Any) -> list[ModelSpec]:
+        if not isinstance(releases, list):
+            raise ReleaseSourceError("GitHub releases response must be a list.")
+        valid = [
+            release
+            for release in releases
+            if isinstance(release, dict)
+            and not release.get("draft")
+            and isinstance(release.get("tag_name"), str)
+            and release["tag_name"].strip()
+        ]
+        # Newest releases first, regardless of the order the API returned.
+        valid.sort(key=_release_sort_key, reverse=True)
+        specs: list[ModelSpec] = []
+        for release in valid:
+            tag = release["tag_name"].strip()
+            raw_assets = release.get("assets")
+            assets = (
+                [asset for asset in raw_assets if isinstance(asset, dict)]
+                if isinstance(raw_assets, list)
+                else []
             )
+            by_name = {
+                asset["name"]: asset
+                for asset in assets
+                if isinstance(asset.get("name"), str) and asset["name"]
+            }
+            zip_assets = sorted(
+                (
+                    asset
+                    for asset in assets
+                    if isinstance(asset.get("name"), str)
+                    and asset["name"]
+                    and not asset["name"].startswith(".")
+                    and "/" not in asset["name"]
+                    and "\\" not in asset["name"]
+                    and asset["name"].lower().endswith(".zip")
+                    and asset.get("state") in (None, "uploaded")
+                ),
+                key=lambda asset: asset["name"].lower(),
+            )
+            for asset in zip_assets:
+                name = asset["name"]
+                stem = name[:-4]
+                meta: dict[str, Any] = {}
+                sidecar = by_name.get(f"{stem}.json")
+                if sidecar is not None:
+                    meta = self._sidecar_metadata(
+                        sidecar, self.repo, tag, f"{stem}.json"
+                    )
+                download_url = _asset_download_url(asset, self.repo, tag, name)
+                cache_path = self._cache_path(tag, name)
+                fingerprint = _asset_fingerprint(asset)
+                raw_size = asset.get("size")
+                size = (
+                    raw_size
+                    if isinstance(raw_size, int)
+                    and not isinstance(raw_size, bool)
+                    and raw_size > 0
+                    else None
+                )
+                specs.append(
+                    ModelSpec(
+                        public=self._describe_ppo(
+                            tag, name, stem, download_url, meta
+                        ),
+                        path=cache_path,
+                        remote=RemoteModel(
+                            release_tag=tag,
+                            asset_name=name,
+                            download_url=download_url,
+                            cache_path=cache_path,
+                            fingerprint=fingerprint,
+                            size=size,
+                            sha256=_asset_sha256(asset),
+                        ),
+                    )
+                )
         return specs
 
-    def _describe_ppo(
-        self, path: Path, rel_no_ext: str, file_label: str
-    ) -> dict[str, Any]:
-        meta: dict[str, Any] = {}
-        meta_path = path.with_suffix(".json")
-        if meta_path.is_file():
-            try:
-                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    meta = loaded
-            except (OSError, ValueError):
-                meta = {}
+    def _cache_path(self, tag: str, asset_name: str) -> Path:
+        tag_slug = _safe_cache_name(tag, "release")
+        tag_hash = hashlib.sha256(tag.encode("utf-8")).hexdigest()[:8]
+        asset_slug = _safe_cache_name(asset_name, "model.zip")
+        if not asset_slug.lower().endswith(".zip"):
+            asset_slug += ".zip"
+        return (
+            self.cache_dir / f"{tag_slug}-{tag_hash}" / asset_slug
+        ).resolve()
 
+    def _sidecar_metadata(
+        self,
+        asset: dict[str, Any],
+        repo: str | None = None,
+        tag: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        fetcher = getattr(self.releases_client, "fetch_json", None)
+        if fetcher is None:
+            return {}
+        if repo is None or tag is None or name is None:
+            url = asset.get("browser_download_url")
+            if not isinstance(url, str) or not _is_github_download_url(url):
+                return {}
+        else:
+            url = _asset_download_url(asset, repo, tag, name)
+        key = (url, _asset_fingerprint(asset))
+        cached = self._metadata_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        try:
+            loaded = fetcher(url)
+        except Exception:
+            loaded = None
+        meta = loaded if isinstance(loaded, dict) else {}
+        self._metadata_cache[key] = meta
+        return dict(meta)
+
+    def _describe_ppo(
+        self,
+        tag: str,
+        asset_name: str,
+        stem: str,
+        download_url: str,
+        meta: dict[str, Any],
+    ) -> dict[str, Any]:
         parts: list[str] = ["MaskablePPO policy"]
         players = meta.get("players")
         if isinstance(players, int) and not isinstance(players, bool):
@@ -327,31 +800,32 @@ class ModelRegistry:
         opponent = meta.get("opponent")
         if isinstance(opponent, str) and opponent:
             parts.append(f"vs {opponent}")
-        if len(parts) == 1:
-            parts.append(file_label)
+        parts.append(f"release {tag}")
 
         return {
-            "id": f"ppo:{rel_no_ext}",
-            "name": _pretty_model_name(path.stem),
+            "id": f"ppo:{tag}/{stem}",
+            "name": _pretty_model_name(stem),
             "kind": "ppo",
             "tagline": "Trained PPO policy",
             "description": " · ".join(parts),
             "glyph": "AI",
             "tone": "ppo",
             "short_name": "PPO",
-            "file": file_label,
+            "file": asset_name,
+            "release": tag,
+            "download_url": download_url,
         }
 
     def list_models(self) -> list[dict[str, Any]]:
         models = [dict(model) for model in _BUILTIN_MODELS]
-        models.extend(spec.public for spec in self._ppo_specs())
+        models.extend(dict(spec.public) for spec in self._refresh_specs())
         return models
 
     def resolve(self, model_id: str) -> ModelSpec:
         for model in _BUILTIN_MODELS:
             if model["id"] == model_id:
                 return ModelSpec(public=dict(model), path=None)
-        for spec in self._ppo_specs():
+        for spec in self._refresh_specs():
             if spec.public["id"] == model_id:
                 return spec
         raise ServiceError(
@@ -406,15 +880,24 @@ class GameService:
 
     def __init__(
         self,
-        models_dir: Path | str | None = None,
         *,
+        github_repo: str | None = None,
+        cache_dir: Path | str | None = None,
         device: str = "auto",
         ppo_loader: Callable[[Path, str], Any] | None = None,
+        releases_client: Any | None = None,
+        catalog_ttl: float = DEFAULT_CATALOG_TTL,
         session_limit: int = 200,
         session_ttl: float = 6 * 60 * 60,
         root: Path | str | None = None,
     ) -> None:
-        self.registry = ModelRegistry(models_dir=models_dir, root=root)
+        self.registry = ModelRegistry(
+            releases_client,
+            github_repo=github_repo,
+            cache_dir=cache_dir,
+            catalog_ttl=catalog_ttl,
+            root=root,
+        )
         self.device = device
         self._ppo_loader = ppo_loader or _default_ppo_loader
         self._ppo_cache: dict[Path, tuple[int, Any]] = {}
@@ -428,6 +911,7 @@ class GameService:
     def models_payload(self) -> dict[str, Any]:
         with self._lock:
             models = self.registry.list_models()
+            catalog_error = self.registry.catalog_error
         return {
             "models": models,
             "default_model": DEFAULT_MODEL,
@@ -435,7 +919,9 @@ class GameService:
             "players_options": [2, 3, 4],
             "seed_range": {"min": 0, "max": MAX_SEED},
             "has_ppo": any(model["kind"] == "ppo" for model in models),
-            "models_dir": self.registry.models_dir_label,
+            "models_repo": self.registry.repo,
+            "models_source": "github_releases",
+            "models_error": catalog_error,
         }
 
     def create_game(self, payload: Any) -> dict[str, Any]:
@@ -453,7 +939,7 @@ class GameService:
             )
             state = new_game(opponent_count + 1, rng)
             session = GameSession(
-                id=uuid.uuid4().hex[:12],
+                id=secrets.token_urlsafe(18),
                 seed=seed_value,
                 model=_model_summary(spec.public),
                 state=state,
@@ -637,14 +1123,98 @@ class GameService:
 
     # -- opponents ------------------------------------------------------
 
-    def _get_ppo_model(self, path: Path) -> Any:
+    @staticmethod
+    def _cache_record_matches(path: Path, fingerprint: str) -> bool:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(payload, dict) and payload.get("fingerprint") == fingerprint
+
+    def _ensure_local_model(self, spec: ModelSpec) -> Path:
+        if spec.remote is None:
+            if spec.path is None:
+                raise ServiceError(
+                    404,
+                    "model_missing",
+                    "That trained model file is not available. Pick another model.",
+                )
+            return spec.path
+        remote = spec.remote
+        target = remote.cache_path
+        record_path = target.with_name(f"{target.name}.source.json")
+        try:
+            already_cached = (
+                target.is_file()
+                and target.stat().st_size > 0
+                and self._cache_record_matches(record_path, remote.fingerprint)
+            )
+        except OSError:
+            already_cached = False
+        if already_cached:
+            return target
+        try:
+            self.registry.releases_client.download_asset(
+                remote.download_url, target
+            )
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+            raise ServiceError(
+                502,
+                "model_download_failed",
+                f"Couldn't download PPO model '{remote.asset_name}' from "
+                f"release '{remote.release_tag}': {detail}",
+            ) from exc
+        try:
+            downloaded = target.is_file() and target.stat().st_size > 0
+        except OSError:
+            downloaded = False
+        if not downloaded:
+            raise ServiceError(
+                502,
+                "model_download_failed",
+                f"Downloaded PPO model '{remote.asset_name}' was empty.",
+            )
+        if remote.sha256 is not None:
+            try:
+                actual_sha256 = _file_sha256(target)
+            except OSError as exc:
+                target.unlink(missing_ok=True)
+                raise ServiceError(
+                    502,
+                    "model_download_failed",
+                    f"Couldn't verify downloaded PPO model "
+                    f"'{remote.asset_name}': {exc}",
+                ) from exc
+            if actual_sha256 != remote.sha256:
+                target.unlink(missing_ok=True)
+                raise ServiceError(
+                    502,
+                    "model_download_failed",
+                    f"Downloaded PPO model '{remote.asset_name}' failed its "
+                    "integrity check.",
+                )
+        record = {
+            "release": remote.release_tag,
+            "asset": remote.asset_name,
+            "url": remote.download_url,
+            "fingerprint": remote.fingerprint,
+        }
+        try:
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        except OSError:
+            pass
+        return target
+
+    def _get_ppo_model(self, spec: ModelSpec) -> Any:
+        path = self._ensure_local_model(spec)
         try:
             mtime = path.stat().st_mtime_ns
         except OSError as exc:
             raise ServiceError(
                 404,
                 "model_missing",
-                "That trained model file is no longer in the models folder.",
+                "That trained model file is no longer in the model cache.",
             ) from exc
         cached = self._ppo_cache.get(path)
         if cached is not None and cached[0] == mtime:
@@ -663,10 +1233,15 @@ class GameService:
         except Exception as exc:
             first_line = " ".join(str(exc).split())[:240]
             detail = first_line or type(exc).__name__
+            display_name = (
+                spec.remote.asset_name
+                if spec.remote is not None
+                else path.name
+            )
             raise ServiceError(
                 422,
                 "model_load_failed",
-                f"Couldn't load PPO model '{path.name}': {detail}",
+                f"Couldn't load PPO model '{display_name}': {detail}",
             ) from exc
         self._ppo_cache[path] = (mtime, model)
         return model
@@ -689,8 +1264,7 @@ class GameService:
 
         model = spec.public
         if model["kind"] == "ppo":
-            assert spec.path is not None
-            ppo_model = self._get_ppo_model(spec.path)
+            ppo_model = self._get_ppo_model(spec)
             for seat in range(1, opponent_count + 1):
                 opponents[seat] = PpoOpponent(ppo_model, model["name"])
                 roles[seat] = "PPO"

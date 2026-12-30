@@ -26,11 +26,24 @@ from kadi.encoding import (
     encode_observation,
 )
 from kadi.rules import legal_moves, new_game
-from web.game_service import GameService, PpoOpponent, ServiceError
-from web.server import STATIC_DIR, create_server
+from web.game_service import (
+    GameService,
+    GitHubReleasesClient,
+    ModelRegistry,
+    PpoOpponent,
+    ReleaseSourceError,
+    ServiceError,
+)
+from web.server import STATIC_DIR, create_server, load_env_file
 
 _MISSING = object()
 NORMAL_RANKS = {"4", "5", "6", "7", "9", "10"}
+
+
+def _sha256_digest(payload: bytes) -> str:
+    import hashlib
+
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -90,14 +103,103 @@ def request(
     return status, parsed, response_headers, body
 
 
+class _FakeReleasesClient:
+    """Stand-in for GitHubReleasesClient; no network is used in tests."""
+
+    repo = "Omballa/kadi-gym"
+
+    def __init__(
+        self,
+        releases: list[dict[str, Any]] | None = None,
+        *,
+        error: str | None = None,
+        json_payloads: dict[str, Any] | None = None,
+        downloads: dict[str, bytes] | None = None,
+    ) -> None:
+        self.releases = list(releases or [])
+        self.error = error
+        self.json_payloads = dict(json_payloads or {})
+        self.downloads = dict(downloads or {})
+        self.fetch_calls = 0
+        self.download_calls: list[tuple[str, Path]] = []
+        self.json_calls: list[str] = []
+
+    def fetch_releases(self) -> list[dict[str, Any]]:
+        self.fetch_calls += 1
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.releases
+
+    def fetch_json(self, url: str) -> Any:
+        self.json_calls.append(url)
+        if url in self.json_payloads:
+            return self.json_payloads[url]
+        raise RuntimeError("metadata returned 404")
+
+    def download_asset(self, url: str, destination: Path) -> None:
+        self.download_calls.append((url, Path(destination)))
+        if url not in self.downloads:
+            raise RuntimeError("Model download failed (404)")
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(self.downloads[url])
+
+
+def _asset(
+    tag: str,
+    name: str,
+    *,
+    asset_id: int = 1,
+    updated_at: str = "2026-12-30T18:22:51Z",
+    digest: str | None = None,
+    size: int = 3_596_570,
+    include_url: bool = True,
+) -> dict[str, Any]:
+    asset: dict[str, Any] = {
+        "id": asset_id,
+        "name": name,
+        "state": "uploaded",
+        "size": size,
+        "updated_at": updated_at,
+        "digest": digest,
+    }
+    if include_url:
+        asset["browser_download_url"] = (
+            f"https://github.com/Omballa/kadi-gym/releases/download/{tag}/{name}"
+        )
+    return asset
+
+
+def _release(
+    tag: str,
+    assets: list[dict[str, Any]],
+    *,
+    release_id: int = 1,
+    published_at: str = "2026-12-30T18:23:01Z",
+    created_at: str = "2026-12-29T10:13:40Z",
+    draft: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": release_id,
+        "tag_name": tag,
+        "name": tag,
+        "draft": draft,
+        "prerelease": False,
+        "published_at": published_at,
+        "created_at": created_at,
+        "assets": assets,
+    }
+
+
 @pytest.fixture()
 def web(tmp_path: Path) -> Iterator[SimpleNamespace]:
-    models_dir = tmp_path / "models"
-    models_dir.mkdir()
-    service = GameService(models_dir=models_dir)
+    cache_dir = tmp_path / "cache"
+    service = GameService(
+        releases_client=_FakeReleasesClient(), cache_dir=cache_dir
+    )
     with running_server(service) as (server, base):
         yield SimpleNamespace(
-            service=service, server=server, base=base, models_dir=models_dir
+            service=service, server=server, base=base, cache_dir=cache_dir
         )
 
 
@@ -125,6 +227,9 @@ def test_health_and_models_endpoint(web: SimpleNamespace) -> None:
     assert body == {"status": "ok"}
     assert headers["Cache-Control"] == "no-store"
     assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["Cross-Origin-Opener-Policy"] == "same-origin"
+    assert "camera=()" in headers["Permissions-Policy"]
     assert "default-src 'self'" in headers["Content-Security-Policy"]
 
     status, body, headers, _ = request(web.base, "GET", "/api/models")
@@ -136,6 +241,9 @@ def test_health_and_models_endpoint(web: SimpleNamespace) -> None:
     assert body["opponent_options"] == [1, 2, 3]
     assert body["players_options"] == [2, 3, 4]
     assert body["has_ppo"] is False
+    assert body["models_repo"] == "Omballa/kadi-gym"
+    assert body["models_source"] == "github_releases"
+    assert body["models_error"] is None
     assert body["seed_range"] == {"min": 0, "max": 2_147_483_647}
     heuristic = body["models"][0]
     assert heuristic["name"] == "Heuristic"
@@ -143,47 +251,115 @@ def test_health_and_models_endpoint(web: SimpleNamespace) -> None:
     assert heuristic["glyph"] == "H"
 
 
-def test_models_endpoint_discovers_ppo_zip_files(tmp_path: Path) -> None:
-    models_dir = tmp_path / "models"
-    models_dir.mkdir()
-    (models_dir / "poka_ppo.zip").write_bytes(b"placeholder")
-    (models_dir / "poka_ppo.json").write_text(
-        json.dumps(
-            {
-                "players": 4,
-                "opponent": "heuristic",
-                "trained_timesteps": 200_000,
-            }
-        ),
-        encoding="utf-8",
+def test_models_endpoint_lists_github_releases_newest_first(
+    tmp_path: Path,
+) -> None:
+    newer_zip = _asset(
+        "kadi_ppo_v1",
+        "iter3_2p_league_ms2000_best.zip",
+        asset_id=10,
+        digest="sha256:abc",
     )
-    nested = models_dir / "checkpoints"
-    nested.mkdir()
-    (nested / "agent_v2.zip").write_bytes(b"placeholder")
-    (models_dir / "notes.txt").write_text("not a model", encoding="utf-8")
-    (models_dir / ".hidden.zip").write_bytes(b"placeholder")
-
-    service = GameService(models_dir=models_dir)
+    sidecar = _asset(
+        "kadi_ppo_v1",
+        "iter3_2p_league_ms2000_best.json",
+        asset_id=11,
+    )
+    older_zip = _asset("kadi_ppo_v0", "poka_ppo.zip", asset_id=20)
+    older_extra = _asset("kadi_ppo_v0", "agent_v2.zip", asset_id=21)
+    ignored = [
+        _asset("kadi_ppo_v1", "notes.txt", asset_id=12),
+        _asset("kadi_ppo_v1", ".hidden.zip", asset_id=13),
+        _asset("kadi_ppo_v1", "missing-url.zip", asset_id=14, include_url=False),
+    ]
+    # Feed oldest-first to prove the registry sorts newest releases first.
+    older = _release(
+        "kadi_ppo_v0",
+        [older_zip, older_extra],
+        release_id=1,
+        published_at="2026-01-01T00:00:00Z",
+        created_at="2026-01-01T00:00:00Z",
+    )
+    newer = _release(
+        "kadi_ppo_v1",
+        [newer_zip, sidecar, *ignored],
+        release_id=2,
+        published_at="2026-12-30T18:23:01Z",
+    )
+    draft = _release(
+        "kadi_ppo_v2",
+        [_asset("kadi_ppo_v2", "draft_model.zip", asset_id=30)],
+        release_id=3,
+        published_at="2027-01-01T00:00:00Z",
+        draft=True,
+    )
+    client = _FakeReleasesClient(
+        releases=[older, newer, draft],
+        json_payloads={
+            sidecar["browser_download_url"]: {
+                "players": 2,
+                "opponent": "mixed",
+                "trained_timesteps": 500_000,
+            }
+        },
+    )
+    service = GameService(releases_client=client, cache_dir=tmp_path / "cache")
     payload = service.models_payload()
     assert payload["has_ppo"] is True
+    assert payload["models_repo"] == "Omballa/kadi-gym"
+    assert payload["models_source"] == "github_releases"
+    assert payload["models_error"] is None
     ppo_models = [m for m in payload["models"] if m["kind"] == "ppo"]
     assert [m["id"] for m in ppo_models] == [
-        "ppo:checkpoints/agent_v2",
-        "ppo:poka_ppo",
+        "ppo:kadi_ppo_v1/iter3_2p_league_ms2000_best",
+        "ppo:kadi_ppo_v1/missing-url",
+        "ppo:kadi_ppo_v0/agent_v2",
+        "ppo:kadi_ppo_v0/poka_ppo",
     ]
 
-    main = next(m for m in ppo_models if m["id"] == "ppo:poka_ppo")
-    assert main["name"] == "Poka PPO"
+    main = ppo_models[0]
+    assert main["name"] == "Iter3 2p League Ms2000 Best"
     assert main["tagline"] == "Trained PPO policy"
     assert main["glyph"] == "AI"
     assert main["tone"] == "ppo"
-    assert "4 players" in main["description"]
-    assert "200,000 steps" in main["description"]
-    assert "vs heuristic" in main["description"]
+    assert "2 players" in main["description"]
+    assert "500,000 steps" in main["description"]
+    assert "vs mixed" in main["description"]
+    assert "release kadi_ppo_v1" in main["description"]
+    assert main["file"] == "iter3_2p_league_ms2000_best.zip"
+    assert main["release"] == "kadi_ppo_v1"
+    assert main["download_url"] == (
+        "https://github.com/Omballa/kadi-gym/releases/download/"
+        "kadi_ppo_v1/iter3_2p_league_ms2000_best.zip"
+    )
 
-    nested_model = next(m for m in ppo_models if m["id"].endswith("agent_v2"))
-    assert nested_model["name"] == "Agent V2"
-    assert "checkpoints/agent_v2.zip" in nested_model["description"]
+    # A missing browser_download_url is rebuilt in the canonical release form.
+    rebuilt = ppo_models[1]
+    assert rebuilt["download_url"] == (
+        "https://github.com/Omballa/kadi-gym/releases/download/"
+        "kadi_ppo_v1/missing-url.zip"
+    )
+    older_model = ppo_models[-1]
+    assert older_model["name"] == "Poka PPO"
+    assert older_model["tagline"] == "Trained PPO policy"
+    assert "release kadi_ppo_v0" in older_model["description"]
+
+    # Catalog is cached briefly, so repeated list calls do not hammer GitHub.
+    service.models_payload()
+    assert client.fetch_calls == 1
+
+
+def test_models_endpoint_survives_github_release_failure(tmp_path: Path) -> None:
+    client = _FakeReleasesClient(error="GitHub API rate limit exceeded")
+    service = GameService(releases_client=client, cache_dir=tmp_path / "cache")
+    payload = service.models_payload()
+    assert [model["id"] for model in payload["models"]] == [
+        "heuristic",
+        "random",
+        "mixed",
+    ]
+    assert payload["has_ppo"] is False
+    assert "rate limit" in payload["models_error"]
 
 
 # ---------------------------------------------------------------------------
@@ -590,13 +766,18 @@ def test_ppo_opponent_rejects_illegal_or_malformed_output() -> None:
 
 
 def test_trained_ppo_model_can_be_selected_via_http(tmp_path: Path) -> None:
-    models_dir = tmp_path / "models"
-    models_dir.mkdir()
-    zip_path = models_dir / "poka_ppo.zip"
-    zip_path.write_bytes(b"fake-trained-model")
-    (models_dir / "poka_ppo.json").write_text(
-        json.dumps({"players": 2, "opponent": "random", "trained_timesteps": 512}),
-        encoding="utf-8",
+    zip_asset = _asset("kadi_ppo_v1", "poka_ppo.zip", asset_id=41)
+    json_asset = _asset("kadi_ppo_v1", "poka_ppo.json", asset_id=42)
+    client = _FakeReleasesClient(
+        releases=[_release("kadi_ppo_v1", [zip_asset, json_asset])],
+        json_payloads={
+            json_asset["browser_download_url"]: {
+                "players": 2,
+                "opponent": "random",
+                "trained_timesteps": 512,
+            }
+        },
+        downloads={zip_asset["browser_download_url"]: b"fake-trained-model"},
     )
 
     model = _FakePpoModel()
@@ -607,16 +788,24 @@ def test_trained_ppo_model_can_be_selected_via_http(tmp_path: Path) -> None:
         return model
 
     service = GameService(
-        models_dir=models_dir, device="cpu", ppo_loader=loader, root=tmp_path
+        releases_client=client,
+        cache_dir=tmp_path / "cache",
+        device="cpu",
+        ppo_loader=loader,
     )
     with running_server(service) as (_, base):
         status, models, _, _ = request(base, "GET", "/api/models")
         assert status == 200
         assert models["has_ppo"] is True
-        assert "ppo:poka_ppo" in {m["id"] for m in models["models"]}
-        assert models["models_dir"] == "models"
+        assert "ppo:kadi_ppo_v1/poka_ppo" in {
+            m["id"] for m in models["models"]
+        }
+        assert models["models_repo"] == "Omballa/kadi-gym"
+        assert models["models_error"] is None
 
-        snap = _create(base, model_id="ppo:poka_ppo", opponents=2, seed=42)
+        snap = _create(
+            base, model_id="ppo:kadi_ppo_v1/poka_ppo", opponents=2, seed=42
+        )
         assert snap["model"]["kind"] == "ppo"
         assert snap["model"]["name"] == "Poka PPO"
         for seat in (1, 2):
@@ -624,7 +813,13 @@ def test_trained_ppo_model_can_be_selected_via_http(tmp_path: Path) -> None:
             assert snap["players"][seat]["tone"] == "ppo"
             assert snap["players"][seat]["glyph"] == "AI"
         assert len(loader_calls) == 1
-        assert loader_calls[0][1] == "cpu"
+        cached_path, device = loader_calls[0]
+        assert device == "cpu"
+        assert cached_path.is_file()
+        assert cached_path.read_bytes() == b"fake-trained-model"
+        assert cached_path.name == "poka_ppo.zip"
+        assert (tmp_path / "cache") in cached_path.parents
+        assert len(client.download_calls) == 1
 
         # Picking ends the human's turn, so the PPO-driven bots must respond.
         pick_move = next(m for m in snap["you"]["legal_moves"] if m["type"] == "pick")
@@ -648,10 +843,14 @@ def test_trained_ppo_model_can_be_selected_via_http(tmp_path: Path) -> None:
         if final["status"] == "playing":
             assert final["public"]["current_player"] == 0
 
-        # A second game with the same file reuses the cached model object.
+        # A second game with the same release asset reuses the cached download
+        # and the cached model object.
         calls_before = len(model.calls)
-        snap_two = _create(base, model_id="ppo:poka_ppo", opponents=1, seed=7)
+        snap_two = _create(
+            base, model_id="ppo:kadi_ppo_v1/poka_ppo", opponents=1, seed=7
+        )
         assert len(loader_calls) == 1
+        assert len(client.download_calls) == 1
         assert len(model.calls) >= calls_before
         pick_two = next(m for m in snap_two["you"]["legal_moves"] if m["type"] == "pick")
         calls_before_turn = len(model.calls)
@@ -664,29 +863,183 @@ def test_trained_ppo_model_can_be_selected_via_http(tmp_path: Path) -> None:
         assert status == 200, body_two
         assert len(model.calls) > calls_before_turn
         assert len(loader_calls) == 1
+        assert len(client.download_calls) == 1
 
 
 def test_broken_ppo_file_returns_clear_error(tmp_path: Path) -> None:
-    models_dir = tmp_path / "models"
-    models_dir.mkdir()
-    (models_dir / "broken.zip").write_bytes(b"not-a-model")
+    broken = _asset("kadi_ppo_v1", "broken.zip", asset_id=51)
+    client = _FakeReleasesClient(
+        releases=[_release("kadi_ppo_v1", [broken])],
+        downloads={broken["browser_download_url"]: b"not-a-model"},
+    )
 
     def bad_loader(path: Path, device: str) -> Any:
         del path, device
         raise ValueError("not a valid MaskablePPO archive")
 
-    service = GameService(models_dir=models_dir, ppo_loader=bad_loader)
+    service = GameService(
+        releases_client=client, cache_dir=tmp_path / "cache", ppo_loader=bad_loader
+    )
     with running_server(service) as (_, base):
         status, body, _, _ = request(
             base,
             "POST",
             "/api/games",
-            {"model_id": "ppo:broken", "opponents": 1, "seed": 1},
+            {
+                "model_id": "ppo:kadi_ppo_v1/broken",
+                "opponents": 1,
+                "seed": 1,
+            },
         )
         assert status == 422, body
         assert body["error"]["code"] == "model_load_failed"
         assert "broken.zip" in body["error"]["message"]
         assert "not a valid MaskablePPO archive" in body["error"]["message"]
+
+
+def test_release_download_failure_returns_clear_error(tmp_path: Path) -> None:
+    missing = _asset(
+        "kadi_ppo_v1", "missing.zip", asset_id=61, include_url=False
+    )
+    client = _FakeReleasesClient(releases=[_release("kadi_ppo_v1", [missing])])
+    service = GameService(
+        releases_client=client, cache_dir=tmp_path / "cache"
+    )
+    with running_server(service) as (_, base):
+        status, body, _, _ = request(
+            base,
+            "POST",
+            "/api/games",
+            {
+                "model_id": "ppo:kadi_ppo_v1/missing",
+                "opponents": 1,
+                "seed": 1,
+            },
+        )
+        assert status == 502, body
+        assert body["error"]["code"] == "model_download_failed"
+        assert "missing.zip" in body["error"]["message"]
+        assert "kadi_ppo_v1" in body["error"]["message"]
+
+
+def test_model_download_verifies_sha256_digest(tmp_path: Path) -> None:
+    payload = b"fake-trained-model"
+    good_digest = _sha256_digest(payload)
+    good = _asset("kadi_ppo_v1", "good.zip", asset_id=71, digest=good_digest)
+    bad = _asset(
+        "kadi_ppo_v1",
+        "bad.zip",
+        asset_id=72,
+        digest="sha256:" + "0" * 64,
+    )
+    client = _FakeReleasesClient(
+        releases=[_release("kadi_ppo_v1", [good, bad])],
+        downloads={
+            good["browser_download_url"]: payload,
+            bad["browser_download_url"]: payload,
+        },
+    )
+
+    def loader(path: Path, device: str) -> Any:
+        del path, device
+        return _FakePpoModel()
+
+    service = GameService(
+        releases_client=client, cache_dir=tmp_path / "cache", ppo_loader=loader
+    )
+    with running_server(service) as (_, base):
+        status, body, _, _ = request(
+            base,
+            "POST",
+            "/api/games",
+            {"model_id": "ppo:kadi_ppo_v1/good", "opponents": 1, "seed": 1},
+        )
+        assert status == 201, body
+
+        status, body, _, _ = request(
+            base,
+            "POST",
+            "/api/games",
+            {"model_id": "ppo:kadi_ppo_v1/bad", "opponents": 1, "seed": 1},
+        )
+        assert status == 502, body
+        assert body["error"]["code"] == "model_download_failed"
+        assert "integrity check" in body["error"]["message"]
+        cache = tmp_path / "cache"
+        assert not any(path.name == "bad.zip" for path in cache.rglob("*.zip"))
+
+
+def test_untrusted_release_urls_are_rejected_or_rebuilt(tmp_path: Path) -> None:
+    untrusted = _asset("kadi_ppo_v1", "evil.zip", asset_id=81)
+    untrusted["browser_download_url"] = "https://evil.example/evil.zip"
+    client = _FakeReleasesClient(
+        releases=[_release("kadi_ppo_v1", [untrusted])]
+    )
+    registry = ModelRegistry(releases_client=client, cache_dir=tmp_path / "cache")
+    spec = next(
+        spec for spec in registry._refresh_specs() if spec.remote is not None
+    )
+    assert spec.remote is not None
+    assert spec.remote.download_url.startswith(
+        "https://github.com/Omballa/kadi-gym/releases/download/"
+    )
+
+    real_client = GitHubReleasesClient(token="do-not-leak")
+    with pytest.raises(ReleaseSourceError, match="untrusted URL"):
+        real_client.fetch_json("https://evil.example/sidecar.json")
+    with pytest.raises(ReleaseSourceError, match="untrusted URL"):
+        real_client.download_asset(
+            "http://127.0.0.1/private", tmp_path / "model.zip"
+        )
+
+
+def test_env_file_loading_does_not_override_deployment_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# comment",
+                "POKA_TEST_NEW=from-file",
+                'POKA_TEST_QUOTED="hello world"',
+                "export POKA_TEST_EXPORTED=exported",
+                "POKA_TEST_EXISTING=from-file",
+                "not a valid line",
+                "1INVALID=skip",
+                "POKA_TEST_COMMENTED=value # inline",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("POKA_TEST_EXISTING", "from-deployment")
+    for key in (
+        "POKA_TEST_NEW",
+        "POKA_TEST_QUOTED",
+        "POKA_TEST_EXPORTED",
+        "POKA_TEST_COMMENTED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    try:
+        loaded = load_env_file(env_file)
+        assert loaded == env_file
+        assert load_env_file(tmp_path / "missing.env") is None
+        import os
+
+        assert os.environ["POKA_TEST_NEW"] == "from-file"
+        assert os.environ["POKA_TEST_QUOTED"] == "hello world"
+        assert os.environ["POKA_TEST_EXPORTED"] == "exported"
+        assert os.environ["POKA_TEST_COMMENTED"] == "value"
+        assert os.environ["POKA_TEST_EXISTING"] == "from-deployment"
+    finally:
+        for key in (
+            "POKA_TEST_NEW",
+            "POKA_TEST_QUOTED",
+            "POKA_TEST_EXPORTED",
+            "POKA_TEST_COMMENTED",
+            "POKA_TEST_EXISTING",
+        ):
+            os.environ.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +1048,11 @@ def test_broken_ppo_file_returns_clear_error(tmp_path: Path) -> None:
 
 
 def test_session_limit_evicts_oldest_game(tmp_path: Path) -> None:
-    service = GameService(models_dir=tmp_path / "none", session_limit=2)
+    service = GameService(
+        releases_client=_FakeReleasesClient(),
+        cache_dir=tmp_path / "cache",
+        session_limit=2,
+    )
     first = service.create_game({"model_id": "heuristic", "opponents": 1, "seed": 1})
     second = service.create_game({"model_id": "heuristic", "opponents": 1, "seed": 2})
     third = service.create_game({"model_id": "heuristic", "opponents": 1, "seed": 3})
@@ -709,7 +1066,11 @@ def test_session_limit_evicts_oldest_game(tmp_path: Path) -> None:
 
 
 def test_expired_session_is_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    service = GameService(models_dir=tmp_path / "none", session_ttl=10.0)
+    service = GameService(
+        releases_client=_FakeReleasesClient(),
+        cache_dir=tmp_path / "cache",
+        session_ttl=10.0,
+    )
     snap = service.create_game({"model_id": "heuristic", "opponents": 1, "seed": 4})
     now = [1000.0]
     monkeypatch.setattr("web.game_service.time.time", lambda: now[0])

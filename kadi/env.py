@@ -8,23 +8,31 @@ ends.  Illegal actions raise ``ValueError``; they are never silently replaced.
 from __future__ import annotations
 
 import random
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 import gymnasium as gym
 import numpy as np
 
 from .encoding import (
     ACTION_SPACE_SIZE,
-    OBSERVATION_SIZE,
+    OBSERVATION_VERSION,
     action_mask,
     encode_observation,
     index_to_move,
+    observation_size,
 )
-from .opponents import HeuristicOpponent, Opponent, RandomOpponent
+from .opponents import (
+    HeuristicOpponent,
+    Opponent,
+    PpoOpponent,
+    RandomOpponent,
+)
 from .rules import apply_move, new_game
 from .state import GameState
 
 _VALID_OPPONENTS = ("random", "heuristic", "mixed")
+OpponentSpec = str | Path | Opponent | Callable[[], Opponent]
 
 
 class PokaEnv(gym.Env[np.ndarray, int]):
@@ -35,8 +43,13 @@ class PokaEnv(gym.Env[np.ndarray, int]):
     num_players:
         Number of players, 2 to 4.  Player 0 is the learning agent.
     opponent:
-        ``"random"``, ``"heuristic"``, or ``"mixed"``.  Mixed assigns each
-        opponent seat a heuristic policy with probability 0.75.
+        ``"random"``, ``"heuristic"``, ``"mixed"``, a path to a saved
+        MaskablePPO ``.zip`` model, an :class:`Opponent` instance, a zero-arg
+        factory returning an :class:`Opponent`, or a sequence (pool) of any of
+        those specs.  For a sequence, each opponent seat independently draws a
+        spec from the pool at ``reset()`` using the environment's seeded RNG.
+        ``"mixed"`` assigns each opponent seat a heuristic policy with
+        probability 0.75 and random with probability 0.25.
     max_steps:
         Maximum number of applied moves (agent plus opponents) before the
         episode is truncated.
@@ -45,6 +58,10 @@ class PokaEnv(gym.Env[np.ndarray, int]):
     seed:
         Initial seed for the environment's ``random.Random``.  A seed passed
         to ``reset()`` reseeds it deterministically.
+    obs_version:
+        Observation encoding schema version (1 or 2).  Defaults to the latest
+        schema; use ``1`` for models trained with the original 183-feature
+        encoder.
     """
 
     metadata = {"render_modes": ["human", "ansi"], "render_fps": 4}
@@ -52,24 +69,25 @@ class PokaEnv(gym.Env[np.ndarray, int]):
     def __init__(
         self,
         num_players: int = 2,
-        opponent: str = "random",
+        opponent: OpponentSpec | Sequence[OpponentSpec] = "random",
         max_steps: int = 1000,
         render_mode: str | None = None,
         seed: int | None = None,
+        obs_version: int = OBSERVATION_VERSION,
     ) -> None:
         super().__init__()
 
         if not 2 <= num_players <= 4:
             raise ValueError("num_players must be between 2 and 4")
-        if opponent not in _VALID_OPPONENTS:
-            raise ValueError(f"opponent must be one of {_VALID_OPPONENTS}")
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"Unsupported render_mode: {render_mode!r}")
 
+        self.obs_version = int(obs_version)
+        obs_size = observation_size(self.obs_version)
+
         self.num_players = num_players
-        self.opponent_name = opponent
         self.max_steps = max_steps
         self.render_mode = render_mode
         self.agent_player = 0
@@ -78,12 +96,15 @@ class PokaEnv(gym.Env[np.ndarray, int]):
         self.observation_space = gym.spaces.Box(
             low=0.0,
             high=1.0,
-            shape=(OBSERVATION_SIZE,),
+            shape=(obs_size,),
             dtype=np.float32,
         )
 
         self._rng = random.Random(seed) if seed is not None else random.Random()
+        self._model_cache: dict[str, Any] = {}
+        self._set_opponent_spec(opponent)
         self._opponents: list[Opponent | None] = []
+        self._episode_opponent_names: list[str] = []
         self.state: GameState | None = None
         self._last_info: dict[str, Any] = {}
 
@@ -115,7 +136,9 @@ class PokaEnv(gym.Env[np.ndarray, int]):
                 "Could not start an episode with a live agent turn after 100 attempts"
             )
 
-        obs = encode_observation(self.state, self.agent_player)
+        obs = encode_observation(
+            self.state, self.agent_player, version=self.obs_version
+        )
         self._last_info = self._info()
         return obs, self._last_info
 
@@ -146,7 +169,9 @@ class PokaEnv(gym.Env[np.ndarray, int]):
         terminated = self.state.is_over
         truncated = (not terminated) and self.state.move_count >= self.max_steps
         reward = self._reward()
-        obs = encode_observation(self.state, self.agent_player)
+        obs = encode_observation(
+            self.state, self.agent_player, version=self.obs_version
+        )
         self._last_info = self._info()
         return obs, reward, terminated, truncated, self._last_info
 
@@ -172,22 +197,129 @@ class PokaEnv(gym.Env[np.ndarray, int]):
         return None
 
     # ------------------------------------------------------------------
-    # Internals
+    # Opponent configuration / self-play support
     # ------------------------------------------------------------------
+
+    def set_opponent_pool(
+        self, opponent: OpponentSpec | Sequence[OpponentSpec]
+    ) -> None:
+        """Replace the opponent spec/pool for future episodes.
+
+        Existing self-play/league callbacks call this through the vectorised
+        environment API so frozen snapshots become available on the next
+        ``reset()``.  It does not mutate an in-progress game.
+        """
+
+        self._set_opponent_spec(opponent)
+
+    @property
+    def opponent_specs(self) -> tuple[Any, ...]:
+        return tuple(self._opponent_pool)
+
+    def _set_opponent_spec(
+        self, opponent: OpponentSpec | Sequence[OpponentSpec]
+    ) -> None:
+        if isinstance(opponent, (list, tuple)):
+            if not opponent:
+                raise ValueError("opponent pool cannot be empty")
+            for item in opponent:
+                self._validate_opponent_spec(item)
+            self._opponent_pool: list[Any] = list(opponent)
+            self.opponent_name = "pool"
+            return
+
+        self._validate_opponent_spec(opponent)
+        if isinstance(opponent, str):
+            if opponent in _VALID_OPPONENTS:
+                self.opponent_name = opponent
+            else:
+                self.opponent_name = "ppo"
+            self._opponent_pool = [opponent]
+            return
+        if isinstance(opponent, Path):
+            self.opponent_name = "ppo"
+            self._opponent_pool = [str(opponent)]
+            return
+        if isinstance(opponent, Opponent):
+            self.opponent_name = opponent.name
+            self._opponent_pool = [opponent]
+            return
+        self.opponent_name = "callable"
+        self._opponent_pool = [opponent]
+
+    @staticmethod
+    def _validate_opponent_spec(spec: Any) -> None:
+        if isinstance(spec, str):
+            if spec in _VALID_OPPONENTS:
+                return
+            path = Path(spec)
+            if spec.endswith(".zip") or path.is_file():
+                if not path.is_file():
+                    raise ValueError(f"Opponent model not found: {spec}")
+                return
+            raise ValueError(
+                f"opponent must be one of {_VALID_OPPONENTS}, a model path, "
+                f"an Opponent, a factory, or a pool; got {spec!r}"
+            )
+        if isinstance(spec, Path):
+            if not spec.is_file():
+                raise ValueError(f"Opponent model not found: {spec}")
+            return
+        if isinstance(spec, Opponent) or callable(spec):
+            return
+        raise ValueError(
+            "opponent pool entries must be policy names, model paths, "
+            "Opponent instances, or zero-arg factories"
+        )
 
     def _make_opponents(self) -> list[Opponent | None]:
         opponents: list[Opponent | None] = [None]
+        names: list[str] = ["agent"]
         for _seat in range(1, self.num_players):
-            if self.opponent_name == "random":
-                opponents.append(RandomOpponent())
-            elif self.opponent_name == "heuristic":
-                opponents.append(HeuristicOpponent())
-            else:
-                if self._rng.random() < 0.75:
-                    opponents.append(HeuristicOpponent())
-                else:
-                    opponents.append(RandomOpponent())
+            spec = self._rng.choice(self._opponent_pool)
+            opponent = self._instantiate_opponent(spec)
+            opponents.append(opponent)
+            names.append(opponent.name)
+        self._episode_opponent_names = names
         return opponents
+
+    def _instantiate_opponent(self, spec: Any) -> Opponent:
+        if isinstance(spec, str):
+            if spec == "random":
+                return RandomOpponent()
+            if spec == "heuristic":
+                return HeuristicOpponent()
+            if spec == "mixed":
+                if self._rng.random() < 0.75:
+                    return HeuristicOpponent()
+                return RandomOpponent()
+            return self._load_ppo_opponent(spec)
+        if isinstance(spec, Path):
+            return self._load_ppo_opponent(spec)
+        if isinstance(spec, Opponent):
+            return spec
+        opponent = spec()
+        if not isinstance(opponent, Opponent):
+            raise TypeError(
+                "opponent factory must return a kadi.opponents.Opponent"
+            )
+        return opponent
+
+    def _load_ppo_opponent(self, path: str | Path) -> PpoOpponent:
+        model_path = Path(path)
+        key = str(model_path.resolve())
+        model = self._model_cache.get(key)
+        if model is None:
+            try:
+                from sb3_contrib import MaskablePPO
+            except ImportError as exc:  # pragma: no cover - env dependent
+                raise RuntimeError(
+                    "Loading a PPO opponent requires stable-baselines3 and "
+                    "sb3-contrib"
+                ) from exc
+            model = MaskablePPO.load(str(model_path), device="cpu")
+            self._model_cache[key] = model
+        return PpoOpponent(model, name=model_path.stem)
 
     def _advance_until_agent_or_done(self, *, enforce_limit: bool) -> None:
         assert self.state is not None
@@ -228,4 +360,5 @@ class PokaEnv(gym.Env[np.ndarray, int]):
                 for index, hand in enumerate(self.state.hands)
                 if index != self.agent_player
             ],
+            "opponent_names": list(self._episode_opponent_names),
         }

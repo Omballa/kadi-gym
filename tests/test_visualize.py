@@ -211,3 +211,46 @@ def test_chart_primitives_handle_degenerate_data() -> None:
         y_min=0.0,
         y_max=1.0,
     ).startswith("<svg")
+
+
+def test_visualize_warns_about_duplicate_weights(tmp_path: Path) -> None:
+    digest = "a" * 64
+    eval_one = tmp_path / "eval_one.json"
+    eval_one.write_text(
+        json.dumps(
+            _eval_payload(
+                model="models/run_a.zip",
+                model_path="models/run_a.zip",
+                model_sha256=digest,
+            )
+        ),
+        encoding="utf-8",
+    )
+    eval_two = tmp_path / "eval_two.json"
+    eval_two.write_text(
+        json.dumps(
+            _eval_payload(
+                model="models/run_b.zip",
+                model_path="models/run_b.zip",
+                model_sha256=digest,
+            )
+        ),
+        encoding="utf-8",
+    )
+    report = tmp_path / "report.html"
+    code = main(
+        [
+            "--eval",
+            str(eval_one),
+            str(eval_two),
+            "--output",
+            str(report),
+            "--charts-dir",
+            str(tmp_path / "charts"),
+        ]
+    )
+    assert code == 0
+    html_text = report.read_text(encoding="utf-8")
+    assert "Artifact warnings" in html_text
+    assert "share identical weights" in html_text
+    assert "Metric guide" in html_text

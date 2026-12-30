@@ -5,7 +5,7 @@ Run from anywhere in the repository::
 
     python web/server.py
     python web/server.py --port 8080
-    python web/server.py --models-dir models
+    python web/server.py --github-repo Omballa/kadi-gym
 
 The server uses only the Python standard library. It serves the single-page
 app in ``web/static`` and a small JSON API backed by ``web.game_service``.
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
 import traceback
@@ -29,11 +30,80 @@ ROOT = WEB_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from web.game_service import GameService, ServiceError  # noqa: E402
+from web.game_service import (  # noqa: E402
+    DEFAULT_GITHUB_REPO,
+    GameService,
+    ServiceError,
+)
 
 STATIC_DIR = WEB_DIR / "static"
 MAX_BODY_BYTES = 64 * 1024
 GAME_ID_PATTERN = r"[A-Za-z0-9_-]+"
+_ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def load_env_file(path: Path | str | None = None) -> Path | None:
+    """Load KEY=VALUE pairs from a dotenv file without overriding real env.
+
+    Deployment platforms inject secrets as real environment variables, so
+    existing variables always win over values in the file. The file path
+    defaults to ``$POKA_ENV_FILE`` or ``<repo>/.env``. Values are never logged.
+    """
+
+    if path is None:
+        override = os.environ.get("POKA_ENV_FILE")
+        env_path = Path(override).expanduser() if override else ROOT / ".env"
+    else:
+        env_path = Path(path).expanduser()
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        print(
+            f"Warning: could not read env file {env_path}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            print(
+                f"Warning: ignoring malformed line {lineno} in {env_path}",
+                file=sys.stderr,
+            )
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_PATTERN.fullmatch(key):
+            print(
+                f"Warning: ignoring invalid variable name on line {lineno} "
+                f"in {env_path}",
+                file=sys.stderr,
+            )
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            quote = value[0]
+            value = value[1:-1]
+            if quote == '"':
+                value = (
+                    value.replace(r"\\", "\\")
+                    .replace(r"\"", '"')
+                    .replace(r"\n", "\n")
+                    .replace(r"\r", "\r")
+                    .replace(r"\t", "\t")
+                )
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if key not in os.environ:
+            os.environ[key] = value
+    return env_path
 
 _CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -51,7 +121,10 @@ _CONTENT_TYPES: dict[str, str] = {
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"),
     (
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data:; "
@@ -293,18 +366,24 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     *,
-    models_dir: Path | str | None = None,
+    github_repo: str | None = None,
+    cache_dir: Path | str | None = None,
     device: str = "auto",
     service: GameService | None = None,
     static_dir: Path = STATIC_DIR,
     quiet: bool = False,
     ppo_loader: Any = None,
+    releases_client: Any = None,
 ) -> PokaHTTPServer:
     """Create a configured server without starting its event loop."""
 
     if service is None:
         service = GameService(
-            models_dir=models_dir, device=device, ppo_loader=ppo_loader
+            github_repo=github_repo,
+            cache_dir=cache_dir,
+            device=device,
+            ppo_loader=ppo_loader,
+            releases_client=releases_client,
         )
     return PokaHTTPServer(
         (host, port), service, static_dir=Path(static_dir), quiet=quiet
@@ -312,32 +391,44 @@ def create_server(
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env_file()
     parser = argparse.ArgumentParser(
         description="Serve the interactive Poka web platform"
     )
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="interface to bind (default: 127.0.0.1)",
+        default=os.environ.get("POKA_HOST", "127.0.0.1"),
+        help=(
+            "interface to bind (default: $POKA_HOST or 127.0.0.1; use "
+            "0.0.0.0 inside containers)"
+        ),
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8000,
-        help="port to listen on (default: 8000)",
+        default=os.environ.get("PORT", "8000"),
+        help="port to listen on (default: $PORT or 8000)",
     )
     parser.add_argument(
-        "--models-dir",
+        "--github-repo",
+        default=os.environ.get("POKA_GITHUB_REPO", DEFAULT_GITHUB_REPO),
+        help=(
+            "GitHub repository whose releases host trained MaskablePPO "
+            f".zip models (default: {DEFAULT_GITHUB_REPO})"
+        ),
+    )
+    parser.add_argument(
+        "--cache-dir",
         default=None,
         help=(
-            "folder scanned for trained MaskablePPO .zip models "
-            "(default: <repo>/models)"
+            "folder for downloaded release models "
+            "(default: $POKA_MODEL_CACHE or ~/.cache/kadi-gym/models)"
         ),
     )
     parser.add_argument(
         "--device",
-        default="auto",
-        help="torch device used for PPO inference (default: auto)",
+        default=os.environ.get("POKA_DEVICE", "auto"),
+        help="torch device used for PPO inference (default: $POKA_DEVICE or auto)",
     )
     parser.add_argument(
         "--quiet",
@@ -355,7 +446,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    service = GameService(models_dir=args.models_dir, device=args.device)
+    service = GameService(
+        github_repo=args.github_repo, cache_dir=args.cache_dir, device=args.device
+    )
     try:
         server = create_server(
             args.host, args.port, service=service, quiet=args.quiet
@@ -378,8 +471,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Local URL : http://{display_host}:{port}")
     print(
         f"  Models    : {builtin_count} built-in, {ppo_count} trained PPO "
-        f"(from {service.registry.models_dir_label}/)"
+        f"(GitHub releases: {service.registry.repo})"
     )
+    if models_info.get("models_error"):
+        print(f"  Model feed: unavailable ({models_info['models_error']})")
     print("  Stop      : Ctrl+C")
     sys.stdout.flush()
 

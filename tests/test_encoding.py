@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
-import numpy as np
+import random
 
+import numpy as np
+import pytest
+
+import kadi.encoding as encoding
 from kadi.cards import CARD_TO_INDEX, Rank, Suit
 from kadi.encoding import (
     ACTION_SPACE_SIZE,
     OBSERVATION_SIZE,
+    OBSERVATION_SIZE_V1,
+    OBSERVATION_SIZE_V2,
     action_mask,
     encode_observation,
+    encode_observation_v1,
     index_to_move,
     legal_action_indices,
     move_to_index,
+    observation_size,
+    observation_version_for_size,
 )
-from kadi.rules import EndTurn, Pick, PlayAce, PlayCard, legal_moves
+from kadi.rules import EndTurn, Pick, PlayAce, PlayCard, legal_moves, new_game
 from kadi.state import Phase
 from tests.helpers import c, make_state
 
@@ -144,3 +153,77 @@ def test_action_mask_empty_after_game_over() -> None:
     )
     assert action_mask(state).sum() == 0
     assert legal_action_indices(state) == []
+
+
+def test_observation_versions_and_sizes() -> None:
+    assert OBSERVATION_SIZE_V1 == 183
+    assert OBSERVATION_SIZE_V2 == 283
+    assert OBSERVATION_SIZE == OBSERVATION_SIZE_V2
+    assert observation_size(1) == 183
+    assert observation_size(2) == 283
+    assert observation_version_for_size(183) == 1
+    assert observation_version_for_size(283) == 2
+    with pytest.raises(ValueError):
+        observation_size(3)
+    with pytest.raises(ValueError):
+        observation_version_for_size(999)
+
+    state = make_state(
+        [[c(Rank.SEVEN, Suit.SPADES)], [c(Rank.FIVE, Suit.FLOWERS)]],
+        c(Rank.SEVEN, Suit.HEARTS),
+    )
+    assert encode_observation_v1(state).shape == (183,)
+    assert encode_observation(state, version=1).shape == (183,)
+    assert encode_observation(state).shape == (283,)
+    assert encode_observation(state, version=2).shape == (283,)
+    with pytest.raises(ValueError):
+        encode_observation(state, version=3)
+
+
+def test_v2_public_discard_and_unseen_features() -> None:
+    mine = c(Rank.SEVEN, Suit.SPADES)
+    hidden = c(Rank.NINE, Suit.FLOWERS)
+    extra_discard = c(Rank.SIX, Suit.FLOWERS)
+    state = make_state(
+        [[mine], [c(Rank.FIVE, Suit.FLOWERS)]],
+        c(Rank.SEVEN, Suit.HEARTS),
+        draw=[hidden],
+        discard_extra=[extra_discard],
+    )
+    obs = encode_observation(state)
+    assert obs.shape == (283,)
+    assert float(obs.min()) >= 0.0
+    assert float(obs.max()) <= 1.0
+
+    # Public discard contents include the top and older discarded cards, but
+    # not cards still in the face-down draw pile.
+    assert obs[encoding._DISCARD_CONTENTS_OFF + CARD_TO_INDEX[c(Rank.SEVEN, Suit.HEARTS)]] == 1.0
+    assert obs[encoding._DISCARD_CONTENTS_OFF + CARD_TO_INDEX[extra_discard]] == 1.0
+    assert obs[encoding._DISCARD_CONTENTS_OFF + CARD_TO_INDEX[hidden]] == 0.0
+    # Hand segment still only reveals the agent's own cards.
+    assert obs[CARD_TO_INDEX[mine]] == 1.0
+    assert obs[CARD_TO_INDEX[c(Rank.FIVE, Suit.FLOWERS)]] == 0.0
+
+    # Unseen counts = full deck minus own hand minus public discard.
+    rank_six = encoding._RANK_INDEX_BY_VALUE[Rank.SIX]
+    rank_seven = encoding._RANK_INDEX_BY_VALUE[Rank.SEVEN]
+    hearts = encoding._SUIT_INDEX_BY_VALUE[Suit.HEARTS]
+    assert obs[encoding._UNSEEN_RANK_OFF + rank_six] == pytest.approx(3 / 4)
+    assert obs[encoding._UNSEEN_RANK_OFF + rank_seven] == pytest.approx(2 / 4)
+    assert obs[encoding._UNSEEN_SUIT_OFF + hearts] == pytest.approx(12 / 13)
+
+
+def test_v2_hidden_card_distribution_and_draw_order_do_not_change_observation() -> None:
+    state = new_game(2, random.Random(17))
+    base = encode_observation(state)
+
+    swapped = state.copy()
+    opponent_card = swapped.hands[1][0]
+    draw_card = swapped.draw_pile.cards[0]
+    swapped.hands[1][0] = draw_card
+    swapped.draw_pile.cards[0] = opponent_card
+    np.testing.assert_array_equal(encode_observation(swapped), base)
+
+    reversed_draw = state.copy()
+    reversed_draw.draw_pile.cards.reverse()
+    np.testing.assert_array_equal(encode_observation(reversed_draw), base)

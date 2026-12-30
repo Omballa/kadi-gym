@@ -6,6 +6,14 @@ logs/
 models/
 reports/
 *.egg-info/
+
+# Secrets: never commit local env files or key material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
 QUESTIONS.md
 AGENTS.md
 IMPROVEMENTS.md

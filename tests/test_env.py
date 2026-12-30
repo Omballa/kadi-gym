@@ -7,6 +7,8 @@ multi-player support.
 
 from __future__ import annotations
 
+import random
+
 import gymnasium as gym
 import numpy as np
 import pytest
@@ -16,11 +18,18 @@ from kadi.cards import Rank, Suit
 from kadi.encoding import (
     ACTION_SPACE_SIZE,
     OBSERVATION_SIZE,
+    OBSERVATION_SIZE_V1,
     action_mask,
+    encode_observation,
     move_to_index,
 )
 from kadi.env import PokaEnv
-from kadi.rules import Pick, PlayCard
+from kadi.opponents import (
+    HeuristicOpponent,
+    PpoOpponent,
+    RandomOpponent,
+)
+from kadi.rules import Pick, PlayCard, legal_moves, new_game
 from kadi.state import Phase
 from tests.helpers import c, make_state
 
@@ -211,3 +220,96 @@ def test_env_rejects_invalid_configuration() -> None:
 def test_env_passes_gymnasium_checker_with_masked_actions() -> None:
     env = PokaEnv(num_players=2, opponent="random", max_steps=100, seed=8)
     check_env(_LegalActionCheckWrapper(env), skip_render_check=True)
+
+
+def test_env_observation_versions() -> None:
+    env_v2 = PokaEnv(num_players=2, opponent="random", max_steps=100, seed=9)
+    obs_v2, _ = env_v2.reset(seed=9)
+    assert obs_v2.shape == (OBSERVATION_SIZE,)
+    assert obs_v2.shape == (283,)
+
+    env_v1 = PokaEnv(
+        num_players=2, opponent="random", max_steps=100, seed=9, obs_version=1
+    )
+    obs_v1, _ = env_v1.reset(seed=9)
+    assert obs_v1.shape == (OBSERVATION_SIZE_V1,)
+    with pytest.raises(ValueError):
+        PokaEnv(obs_version=3)
+
+
+def test_env_opponent_pool_is_seeded_and_deterministic() -> None:
+    pool = [
+        RandomOpponent(),
+        HeuristicOpponent(),
+        lambda: RandomOpponent(),
+    ]
+    env_a = PokaEnv(num_players=4, opponent=pool, max_steps=80, seed=11)
+    env_b = PokaEnv(num_players=4, opponent=pool, max_steps=80, seed=11)
+    obs_a, info_a = env_a.reset(seed=11)
+    obs_b, info_b = env_b.reset(seed=11)
+    assert info_a["opponent_names"] == info_b["opponent_names"]
+    assert info_a["opponent_names"][0] == "agent"
+    assert len(info_a["opponent_names"]) == 4
+    assert np.array_equal(obs_a, obs_b)
+
+    for _ in range(10):
+        if env_a.state is None or env_a.state.is_over:
+            break
+        legal_a = np.flatnonzero(env_a.action_masks())
+        legal_b = np.flatnonzero(env_b.action_masks())
+        assert np.array_equal(legal_a, legal_b)
+        action = int(legal_a[0])
+        obs_a, _, term_a, trunc_a, info_a = env_a.step(action)
+        obs_b, _, term_b, trunc_b, info_b = env_b.step(action)
+        assert np.array_equal(obs_a, obs_b)
+        assert (term_a, trunc_a, info_a["opponent_names"]) == (
+            term_b,
+            trunc_b,
+            info_b["opponent_names"],
+        )
+        if term_a or trunc_a:
+            break
+
+    env_a.set_opponent_pool("heuristic")
+    _, info_new = env_a.reset(seed=12)
+    assert info_new["opponent_names"][1:] == ["heuristic"] * 3
+
+
+def test_env_rejects_missing_model_opponent_and_empty_pool() -> None:
+    with pytest.raises(ValueError):
+        PokaEnv(opponent="missing_model.zip")
+    with pytest.raises(ValueError):
+        PokaEnv(opponent=[])
+    with pytest.raises(ValueError):
+        PokaEnv(opponent=[object()])  # type: ignore[list-item]
+
+
+def test_ppo_opponent_infers_legacy_observation_version() -> None:
+    class _FakeModel:
+        def __init__(self) -> None:
+            from gymnasium import spaces
+
+            self.observation_space = spaces.Box(
+                low=0.0, high=1.0, shape=(OBSERVATION_SIZE_V1,), dtype=np.float32
+            )
+            self.calls: list[tuple[np.ndarray, np.ndarray, bool]] = []
+
+        def predict(self, obs, action_masks=None, deterministic=False):
+            assert action_masks is not None
+            self.calls.append(
+                (np.asarray(obs).copy(), np.asarray(action_masks).copy(), deterministic)
+            )
+            legal = np.flatnonzero(action_masks)
+            return np.array([int(legal[0])]), None
+
+    state = new_game(2, random.Random(3))
+    model = _FakeModel()
+    opponent = PpoOpponent(model)  # type: ignore[arg-type]
+    assert opponent.obs_version == 1
+    move = opponent.choose_move(state, random.Random(0))
+    assert move in legal_moves(state)
+    obs, mask, deterministic = model.calls[0]
+    assert obs.shape == (OBSERVATION_SIZE_V1,)
+    assert deterministic is True
+    assert mask.shape == (ACTION_SPACE_SIZE,)
+    np.testing.assert_array_equal(obs, encode_observation(state, state.current_player, version=1))

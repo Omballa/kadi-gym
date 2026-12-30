@@ -16,7 +16,13 @@ import sys
 from pathlib import Path
 
 from kadi.encoding import action_mask, encode_observation, move_to_index
-from kadi.opponents import HeuristicOpponent, Opponent, RandomOpponent, make_opponent
+from kadi.opponents import (
+    HeuristicOpponent,
+    Opponent,
+    PpoOpponent,
+    RandomOpponent,
+    make_opponent,
+)
 from kadi.rules import (
     Move,
     apply_move,
@@ -38,9 +44,14 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--opponent",
-        choices=("random", "heuristic", "mixed"),
+        choices=("random", "heuristic", "mixed", "ppo"),
         default="heuristic",
         help="opponent policy (default: heuristic)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="MaskablePPO .zip path used when --opponent ppo",
     )
     parser.add_argument(
         "--human-player",
@@ -80,6 +91,7 @@ def _make_opponents(
     rng: random.Random,
     *,
     hotseat: bool,
+    ppo_opponent: Opponent | None = None,
 ) -> list[Opponent | None]:
     opponents: list[Opponent | None] = [None] * num_players
     if hotseat:
@@ -91,6 +103,10 @@ def _make_opponents(
             opponents[player] = (
                 HeuristicOpponent() if rng.random() < 0.75 else RandomOpponent()
             )
+        elif policy == "ppo":
+            if ppo_opponent is None:
+                raise ValueError("--opponent ppo requires --model")
+            opponents[player] = ppo_opponent
         else:
             opponents[player] = make_opponent(policy)
     return opponents
@@ -150,12 +166,26 @@ def main() -> int:
         seed = random.SystemRandom().randrange(1_000_000)
     rng = random.Random(seed)
     state = new_game(args.players, rng)
+    ppo_opponent: Opponent | None = None
+    if args.opponent == "ppo":
+        if not args.model:
+            print("--opponent ppo requires --model PATH", file=sys.stderr)
+            return 2
+        from sb3_contrib import MaskablePPO
+
+        from kadi.evaluation import resolve_model_path
+
+        model = MaskablePPO.load(
+            str(resolve_model_path(args.model)), device="cpu"
+        )
+        ppo_opponent = PpoOpponent(model, name="ppo")
     opponents = _make_opponents(
         args.players,
         args.human_player,
         args.opponent,
         rng,
         hotseat=args.hotseat,
+        ppo_opponent=ppo_opponent,
     )
 
     record_handle = None
