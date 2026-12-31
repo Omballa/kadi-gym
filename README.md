@@ -25,7 +25,7 @@ python web/server.py          # optional browser platform: http://127.0.0.1:8000
 ./workflow.sh --timesteps 64 --eval-episodes 2 --probe-episodes 1 stage1
 ```
 
-A live version is available at [Live Demo](https://brandon.co.ke)
+A live version is available at [Live Demo](https://kadi.brandon.co.ke)
 
 The system Python on this machine is externally managed, so the project uses a
 local `.venv`. The approved dependencies are `gymnasium`, `numpy`, `pytest`,
